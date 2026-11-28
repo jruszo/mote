@@ -1283,6 +1283,54 @@ describe("createContextCompactionPrepareTurn", () => {
 		expect(compacted).toBe(messages);
 	});
 
+	it("skips whole-request diagnostics on turns that do not compact", async () => {
+		const logger = { debug: vi.fn(), log: vi.fn() };
+		const prepareTurn = createContextCompactionPrepareTurn({
+			providerId: "openrouter",
+			modelId: "minimax/minimax-m3",
+			providerConfig: {
+				providerId: "openrouter",
+				modelId: "minimax/minimax-m3",
+			} as LlmsProviders.ProviderConfig,
+			compaction: { enabled: true, strategy: "basic" },
+			logger,
+		});
+		const messages: LlmsProviders.Message[] = [
+			{ role: "user", content: "hello" },
+			{ role: "assistant", content: "hi" },
+		];
+		const stringify = vi.spyOn(JSON, "stringify");
+		const result = await prepareTurn?.({
+			agentId: "agent-1",
+			conversationId: "conv-1",
+			parentAgentId: null,
+			iteration: 1,
+			abortSignal: new AbortController().signal,
+			systemPrompt: "You are helpful.",
+			tools: [],
+			messages,
+			apiMessages: messages,
+			model: {
+				id: "minimax/minimax-m3",
+				provider: "openrouter",
+				info: { id: "minimax/minimax-m3", maxInputTokens: 1_000_000 },
+			},
+		});
+		const requestSerialized = stringify.mock.calls.some(
+			([value]) => value === messages,
+		);
+		stringify.mockRestore();
+
+		expect(result).toBeUndefined();
+		expect(requestSerialized).toBe(false);
+		const diagnostics = logger.debug.mock.calls.find(
+			([message]) => message === "Context compaction diagnostics",
+		)?.[1];
+		expect(diagnostics).toMatchObject({ shouldCompact: false });
+		expect(diagnostics).not.toHaveProperty("apiMessagesJsonChars");
+		expect(diagnostics).not.toHaveProperty("toolResultCount");
+	});
+
 	it("does not truncate a shallow first task prompt below the trigger for high-output models", async () => {
 		const prepareTurn = createContextCompactionPrepareTurn({
 			providerId: "openrouter",

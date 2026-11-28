@@ -389,8 +389,15 @@ export function createContextCompactionPrepareTurn(
 			shouldCompact,
 			messageCount: context.messages.length,
 			apiMessageCount: context.apiMessages.length,
-			apiMessagesJsonChars: safeJsonSize(context.apiMessages),
-			...summarizeToolResults(context.apiMessages),
+			// These serialize the whole request. Logger arguments are built even
+			// when debug output is filtered, so only pay for them on turns that
+			// actually compact, not on every turn of a long session.
+			...(shouldCompact || effectiveMode !== "auto"
+				? {
+						apiMessagesJsonChars: safeJsonSize(context.apiMessages),
+						...summarizeToolResults(context.apiMessages),
+					}
+				: {}),
 		});
 		if (effectiveMode === "auto" && !shouldCompact) {
 			return undefined;

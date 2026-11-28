@@ -82,9 +82,16 @@ source in the benchmark):
   has remote blob storage configured, each write reads the full JSONL file
   back and uploads it. Uploading only the new records (append or multipart)
   would remove that cost for enterprise sessions.
-- **One transcript, many copies.** The orchestrator rebuilds the
-  `ConversationStore` mirror from the full snapshot on every
+- **One transcript, many copies.** Partly done (change 9): the
+  `ConversationStore` sync no longer deep-clones and re-converts the
+  transcript, but it still rebuilds the store's array on every
   `message-added`. Sync incrementally, or keep a single store.
+- **`buildForApi` runs twice per turn** over the whole history: once to
+  produce `apiMessages` for compaction, once in the `beforeModel` bridge for
+  the actual request. The second pass sees fresh request copies (user and
+  extension `beforeModel` hooks may edit them in place), so it rebuilds its
+  indexes and caches miss. Building the request once, after compaction, is
+  the largest remaining per-turn cost (about a third of wall time).
 - **Compaction is projection-only.** The canonical prefix stays in memory
   forever, and each turn re-hashes the compacted prefix (SHA-256 over JSON)
   and deep-copies it with `JSON.parse(JSON.stringify(...))`
@@ -131,6 +138,7 @@ in UI history and persisted sessions. This was left unchanged.
 | 6 | Object tool outputs are serialized once per output object (`WeakMap`); the shared string is the one the `ConversationStore` already retains. | `core/src/session/persisted-tool-result-content.ts` |
 | 7 | Middle-truncation of oversized results is memoized by source string and limit, bounded to 32M source characters, and cleared on conversation reset. | `core/src/session/services/message-builder.ts` |
 | 8 | Transcripts are JSONL (`<id>.messages.jsonl`), replacing the single-document `messages.json`: a header line, one record per message, and `system_prompt` records (last wins). Each write appends only new messages. When an existing message changed or the list shrank (rewind, metadata merged into a turn), the file is truncated after the last unchanged message and the rest re-appended. The first write in a process, or a write after the file changed size behind the writer, rewrites the whole file. | `shared/src/session/messages-file.ts`, `core/src/session/stores/jsonl-transcript-writer.ts`, `session-manifest-store.ts`, readers in core, CLI and desktop |
+| 9 | Per-turn work over the whole history (see below). | `agents/src/agent-runtime.ts`, `core/src/runtime/orchestration/session-runtime-orchestrator.ts`, `runtime/config/agent-message-codec.ts`, `session/services/message-builder.ts`, `session/stores/jsonl-transcript-writer.ts`, `extensions/context/compaction.ts` |
 
 ### Transcript format (change 8)
 
@@ -151,6 +159,50 @@ in UI history and persisted sessions. This was left unchanged.
 - **Remote uploads.** The uploaded object is the JSONL file itself, stored
   under the `messages.jsonl` key. Its contents are read from disk only when
   the uploader asks for them.
+
+### Per-turn history work (change 9)
+
+A CPU profile of a 600-turn run (`bun --cpu-prof --cpu-prof-md`) after
+change 8 showed every turn walking the whole history several times:
+
+- the transcript writer fingerprinting every message (17%);
+- the token estimator fingerprinting every message (15%);
+- `Buffer.byteLength` over every string in the budget pass (12%);
+- `cloneMessages` plus re-conversion on each `message-added` (7–10%).
+
+Each pass saw objects rebuilt that turn, so no identity cache could hit.
+Fixes:
+
+- **Shared transcript reads.** `readSnapshotMessagesShared` (agents) gives
+  the orchestrator the snapshot's uncloned message list.
+  `resolveRequestMessageOrigin` maps each model-request copy back to the
+  transcript message it was copied from. Core converts through
+  `sharedAgentMessageToMessageWithMetadata`, memoized per runtime message
+  (runtime messages are never mutated once in the transcript). As a result,
+  the `ConversationStore` sync and the `prepareTurn` bridge hand out the
+  same objects turn after turn. That re-enables `MessageBuilder`'s
+  incremental reindex, and the token estimator's identity cache hits for
+  the canonical transcript.
+- **Copy-on-write budget truncation.** When the history exceeds the
+  request text budget (always, in a long session), `truncateToTotalTextBudget`
+  used to clone every message and block. It now copies only the ones it
+  cuts, so untouched history keeps its identity.
+- **Byte-exact cuts.** `truncateMiddleToBytes` tries the widest possible
+  cut first, which is the answer for single-byte text, before binary
+  searching. Results are memoized by source string, target and marker
+  (bounded to 16M source characters).
+- **Writer identity skip.** The JSONL writer reuses a message's stored
+  fingerprint when the same object is passed again at the same index.
+- **Compaction diagnostics.** The debug payload serialized the whole
+  request (`JSON.stringify(apiMessages)` plus per-tool-result sizes) on
+  every turn. Logger arguments are built even when debug output is
+  filtered, so with a configured logger (all real hosts) that was a
+  full-history serialization per turn. The benchmark has no logger, so
+  this saving is not in its numbers. These fields are now computed only on
+  turns that compact.
+- **Tried and dropped.** A UTF-8 byte-length cache keyed by string gave no
+  measurable speedup and pinned ~110 MB of strings at 1,000 turns (peak
+  +228 MB), so it was removed.
 
 ## Measuring
 
@@ -237,10 +289,31 @@ the median of 3. Raw results: `benchmarks/memory-2000turns-*.json`.
 - **Live growth is higher.** The extra ~34 MB is the caches (truncation
   memo, serialized tool outputs, token estimates). They scale with the
   transcript and are bounded.
-- **What remains is quadratic in-memory work.** Late turns are still 46×
-  slower than early ones, and the cost is entirely in-process. It has not
-  been profiled yet. The likely sources are per-turn work proportional to
-  the whole history: the
-  `ConversationStore` rebuild on every `message-added`, transcript
-  conversion, request building, and compaction hashing. These are the P1
-  items above.
+- **What remained was quadratic in-memory work.** Late turns were still
+  46× slower than early ones. Change 9 below addresses the hot spots.
+
+#### After change 9 (per-turn history work)
+
+Median of 3. Raw results: `benchmarks/memory-2000turns-perturn.json`
+and `benchmarks/memory-perturn.json`.
+
+| Metric (2,000 turns) | Original | JSONL | Change 9 | vs original | vs JSONL |
+|---|---:|---:|---:|---:|---:|
+| Wall time | 977.6 s | 161.1 s | 102.7 s | -89.5% | -36.3% |
+| Peak memory in use | 2375 MB | 1540 MB | 1544 MB | -35.0% | +0.2% |
+| Peak RSS | 2103 MB | 1530 MB | 1542 MB | -26.7% | +0.7% |
+| Allocator footprint after GC | 1618 MB | 1327 MB | 1185 MB | -26.8% | -10.7% |
+| Live heap growth after GC | 230 MB | 264 MB | 295 MB | +28.3% | +11.8% |
+| Early turn time | 42.8 ms | 3.8 ms | 3.0 ms | -93.0% | -21.1% |
+| Late turn time | 1018.7 ms | 174.7 ms | 108.7 ms | -89.3% | -37.8% |
+
+At the default 200 turns, change 9 takes 605 ms (JSONL 770 ms, original
+8,919 ms) with the same 324 MB peak, and late turns drop from 5.9 to 3.8 ms.
+
+- **Memory.** Peak is unchanged and the post-GC footprint is lower. Live
+  growth is ~31 MB higher, mostly the byte-exact truncation memo (bounded)
+  and identity-keyed estimates that now persist instead of being rebuilt.
+- **What remains.** Late turns are still ~36× slower than early ones. The
+  largest piece is the second `buildForApi` pass per turn (see P1), then
+  the `ConversationStore` array rebuild and the token estimator on request
+  messages that budget truncation re-cuts each turn.

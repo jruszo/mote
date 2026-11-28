@@ -343,6 +343,39 @@ class ControlledStopError extends Error {
 	}
 }
 
+/** Uncloned message list behind each snapshot's lazy `messages` getter. */
+const snapshotMessageSources = new WeakMap<object, readonly AgentMessage[]>();
+
+/**
+ * The snapshot's transcript without the defensive copy `snapshot.messages`
+ * makes on first read. The list and its messages are shared with the
+ * runtime and with every other reader, so callers must treat them as
+ * deeply read-only. For in-process consumers that read the transcript on
+ * every event (the Core session orchestrator); everyone else should use
+ * `snapshot.messages`. Falls back to `snapshot.messages` for snapshots this
+ * runtime did not create or whose `messages` was replaced.
+ */
+export function readSnapshotMessagesShared(
+	snapshot: AgentRuntimeStateSnapshot,
+): readonly AgentMessage[] {
+	return snapshotMessageSources.get(snapshot) ?? snapshot.messages;
+}
+
+/**
+ * The transcript message a model-request message was copied from, or the
+ * message itself when it is not such a copy. Request messages are fresh
+ * copies on every turn; the transcript message behind one is stable and
+ * never mutated, so in-process consumers that see the request first (the
+ * Core `prepareTurn` bridge) can key per-message caches on it. Only valid
+ * while the copy is unmodified, so resolve before anything else touches the
+ * request. The result is shared and must be treated as read-only.
+ */
+export function resolveRequestMessageOrigin(
+	message: AgentMessage,
+): AgentMessage {
+	return requestMessageOrigins.get(message) ?? message;
+}
+
 export class AgentRuntimeAbortError extends Error {
 	readonly reason?: unknown;
 
@@ -437,13 +470,34 @@ function formatHookContextBlock(
 }
 
 function cloneMessages(messages: readonly AgentMessage[]): AgentMessage[] {
-	return messages.map((message) => ({
+	return messages.map(cloneMessage);
+}
+
+function cloneMessage(message: AgentMessage): AgentMessage {
+	return {
 		...message,
 		content: message.content.map((part: AgentMessagePart) => ({ ...part })),
 		metadata: message.metadata ? { ...message.metadata } : undefined,
 		modelInfo: message.modelInfo ? { ...message.modelInfo } : undefined,
 		metrics: message.metrics ? { ...message.metrics } : undefined,
-	}));
+	};
+}
+
+/** Transcript message each model-request copy was made from. */
+const requestMessageOrigins = new WeakMap<AgentMessage, AgentMessage>();
+
+/**
+ * Copies of transcript messages for a model request, each remembering the
+ * transcript message it was copied from (see `resolveRequestMessageOrigin`).
+ */
+function cloneTranscriptForRequest(
+	messages: readonly AgentMessage[],
+): AgentMessage[] {
+	return messages.map((message) => {
+		const copy = cloneMessage(message);
+		requestMessageOrigins.set(copy, message);
+		return copy;
+	});
 }
 
 function usageDelta(
@@ -739,8 +793,10 @@ export class AgentRuntime {
 			},
 			set: (value: AgentMessage[]) => {
 				cloned = value;
+				snapshotMessageSources.delete(snapshot);
 			},
 		});
+		snapshotMessageSources.set(snapshot, source);
 		return snapshot;
 	}
 
@@ -1727,7 +1783,7 @@ export class AgentRuntime {
 		});
 		let request: AgentModelRequest = {
 			systemPrompt: this.config.systemPrompt,
-			messages: cloneMessages(this.state.messages),
+			messages: cloneTranscriptForRequest(this.state.messages),
 			tools: [...this.tools.values()].map<AgentToolDefinition>((tool) => ({
 				name: tool.name,
 				description: tool.description,

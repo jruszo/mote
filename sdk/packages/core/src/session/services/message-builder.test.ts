@@ -2424,3 +2424,85 @@ describe("MessageBuilder truncation memo", () => {
 		);
 	});
 });
+
+describe("MessageBuilder total budget copy-on-write", () => {
+	const turn = (n: number, output: string): Message[] => [
+		{
+			role: "assistant",
+			content: [
+				{
+					type: "tool_use",
+					id: `tool_${n}`,
+					name: "run_commands",
+					input: { commands: [`step ${n}`] },
+				},
+			],
+		},
+		{
+			role: "user",
+			content: [
+				{
+					type: "tool_result",
+					tool_use_id: `tool_${n}`,
+					name: "run_commands",
+					content: output,
+				},
+			],
+		},
+	];
+
+	it("copies only the messages it truncates and leaves the input untouched", () => {
+		const builder = new MessageBuilder({
+			maxToolResultChars: 100_000,
+			maxTotalTextBytes: 12_000,
+		});
+		const small = "s".repeat(200);
+		const large = "L".repeat(20_000);
+		const messages: Message[] = [
+			{ role: "user", content: [{ type: "text", text: "go" }] },
+			...turn(1, small),
+			...turn(2, large),
+			...turn(3, small),
+		];
+		const snapshot = structuredClone(messages);
+
+		const result = builder.buildForApi(messages);
+
+		// The input transcript is not mutated by budget truncation.
+		expect(messages).toEqual(snapshot);
+		// Only the oversized result's message is a copy.
+		expect(result[0]).toBe(messages[0]);
+		expect(result[1]).toBe(messages[1]);
+		expect(result[2]).toBe(messages[2]);
+		expect(result[3]).toBe(messages[3]);
+		expect(result[4]).not.toBe(messages[4]);
+		expect(result[5]).toBe(messages[5]);
+		expect(result[6]).toBe(messages[6]);
+		const cut = (result[4]?.content as ToolResultContent[])[0]?.content;
+		expect(typeof cut).toBe("string");
+		expect((cut as string).length).toBeLessThan(large.length);
+		expect(cut).toContain("to fit provider request budget");
+		const total = result.reduce(
+			(sum, message) =>
+				sum + Buffer.byteLength(JSON.stringify(message.content)),
+			0,
+		);
+		expect(total).toBeLessThan(13_000);
+	});
+
+	it("cuts multi-byte text to the byte budget", () => {
+		const builder = new MessageBuilder({
+			maxToolResultChars: 100_000,
+			maxTotalTextBytes: 3_000,
+		});
+		const wide = "日本語のテキスト".repeat(1_000);
+		const result = builder.buildForApi([
+			{ role: "user", content: [{ type: "text", text: "go" }] },
+			...turn(1, wide),
+		]);
+		const cut = (result[2]?.content as ToolResultContent[])[0]
+			?.content as string;
+		expect(Buffer.byteLength(cut)).toBeLessThanOrEqual(3_000);
+		expect(cut.length).toBeGreaterThan(100);
+	});
+});

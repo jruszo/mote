@@ -27,6 +27,12 @@ interface TrackedTranscriptFile {
 	headerEnd: number;
 	/** Fingerprint of each persisted message, as passed in (pre-normalization). */
 	fingerprints: string[];
+	/**
+	 * The message objects last written, by index. A message passed again as
+	 * the same object is taken as unchanged without fingerprinting it; stored
+	 * transcript messages are not mutated in place.
+	 */
+	objects: unknown[];
 	/** Byte offset of the end of each message's line. */
 	ends: number[];
 	systemPrompts: SystemPromptRecord[];
@@ -210,6 +216,7 @@ export class JsonlTranscriptWriter {
 			size: 0,
 			headerEnd: offset,
 			fingerprints: [],
+			objects: [],
 			ends: [],
 			systemPrompts: [],
 		};
@@ -218,6 +225,7 @@ export class JsonlTranscriptWriter {
 			parts.push(line);
 			offset += byteLength(line);
 			state.fingerprints.push(transcriptMessageFingerprint(message));
+			state.objects.push(message);
 			state.ends.push(offset);
 		}
 		if (input.systemPrompt) {
@@ -241,7 +249,10 @@ export class JsonlTranscriptWriter {
 		const shared = Math.min(messages.length, state.fingerprints.length);
 		let firstDifferent = shared;
 		for (let i = 0; i < messages.length; i++) {
-			incoming[i] = transcriptMessageFingerprint(messages[i]);
+			incoming[i] =
+				i < shared && messages[i] === state.objects[i]
+					? state.fingerprints[i]
+					: transcriptMessageFingerprint(messages[i]);
 			if (i < shared && firstDifferent === shared) {
 				if (incoming[i] !== state.fingerprints[i]) firstDifferent = i;
 			}
@@ -262,6 +273,7 @@ export class JsonlTranscriptWriter {
 			truncatedTo = keepUntil;
 			state.size = keepUntil;
 			state.fingerprints.length = firstDifferent;
+			state.objects.length = firstDifferent;
 			state.ends.length = firstDifferent;
 			state.systemPrompts = state.systemPrompts.filter(
 				(record) => record.offset < keepUntil,
@@ -275,6 +287,7 @@ export class JsonlTranscriptWriter {
 			parts.push(line);
 			offset += byteLength(line);
 			state.fingerprints.push(incoming[i]);
+			state.objects.push(messages[i]);
 			state.ends.push(offset);
 		}
 		const persistedPrompt = state.systemPrompts.at(-1)?.value ?? null;

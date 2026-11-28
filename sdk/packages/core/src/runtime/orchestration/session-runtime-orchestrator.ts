@@ -21,7 +21,11 @@
 
 import { randomUUID } from "node:crypto";
 import type { AgentRuntime } from "@cline/agents";
-import { createAgentRuntime } from "@cline/agents";
+import {
+	createAgentRuntime,
+	readSnapshotMessagesShared,
+	resolveRequestMessageOrigin,
+} from "@cline/agents";
 import {
 	type AgentConfig,
 	type AgentEvent,
@@ -78,7 +82,9 @@ import { ConversationStore } from "../../session/stores/conversation-store";
 import {
 	agentMessagesToMessages,
 	agentMessagesToMessagesWithMetadata,
+	agentMessageToMessageWithMetadata,
 	messagesToAgentMessages,
+	sharedAgentMessageToMessageWithMetadata,
 } from "../config/agent-message-codec";
 import { createAgentRuntimeConfig } from "../config/agent-runtime-config-builder";
 import {
@@ -1264,7 +1270,17 @@ export class SessionRuntime {
 		}
 
 		return async (context) => {
-			const messages = agentMessagesToMessagesWithMetadata(context.messages);
+			// Request messages are fresh copies every turn. Converting through
+			// the transcript message each was copied from reuses one stable
+			// converted object per message, so the per-message caches in
+			// compaction (token estimates) and MessageBuilder (incremental
+			// reindex) keep hitting instead of starting over every turn.
+			const messages = context.messages.map((message) => {
+				const origin = resolveRequestMessageOrigin(message);
+				return origin === message
+					? agentMessageToMessageWithMetadata(message)
+					: sharedAgentMessageToMessageWithMetadata(origin);
+			});
 			const apiMessages = await this.prepareProviderMessagesForApi(messages);
 			const result = await prepareTurn({
 				agentId: context.agentId,
@@ -1332,9 +1348,12 @@ export class SessionRuntime {
 		switch (event.type) {
 			case "message-added":
 			case "assistant-message": {
-				this.syncConversationFromRuntimeMessage(event.snapshot.messages, [
-					event.message,
-				]);
+				// Read the transcript without the snapshot's defensive deep copy:
+				// it is converted (once per message, memoized) and never mutated.
+				this.syncConversationFromRuntimeMessage(
+					readSnapshotMessagesShared(event.snapshot),
+					[event.message],
+				);
 				break;
 			}
 			case "turn-started": {
@@ -1476,7 +1495,7 @@ export class SessionRuntime {
 	): void {
 		if (snapshotMessages.length > 0) {
 			this.conversation.replaceMessages(
-				agentMessagesToMessagesWithMetadata(snapshotMessages),
+				snapshotMessages.map(sharedAgentMessageToMessageWithMetadata),
 			);
 			return;
 		}

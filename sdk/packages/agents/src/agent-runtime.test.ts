@@ -21,7 +21,11 @@ import {
 	TOOL_REJECTION_SUFFIX,
 } from "@cline/shared";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { AgentRuntime } from "./index";
+import {
+	AgentRuntime,
+	readSnapshotMessagesShared,
+	resolveRequestMessageOrigin,
+} from "./index";
 
 beforeEach(() => {
 	resetSdkErrorRateLimiterForTests();
@@ -5196,5 +5200,56 @@ describe("AgentRuntime snapshot transcript", () => {
 		const snapshot = runtime.snapshot();
 		snapshot.messages = [];
 		expect(snapshot.messages).toEqual([]);
+		// A replaced transcript wins over the shared view too.
+		expect(readSnapshotMessagesShared(snapshot)).toEqual([]);
+	});
+
+	it("shares one uncloned transcript across snapshots until it changes", async () => {
+		const runtime = createStreamingRuntime();
+		await runtime.run("hello");
+
+		const first = readSnapshotMessagesShared(runtime.snapshot());
+		const second = readSnapshotMessagesShared(runtime.snapshot());
+		expect(second).toBe(first);
+		expect(first.map((message) => message.role)).toEqual(["user", "assistant"]);
+		// The defensive copy is a different object with the same content.
+		const cloned = runtime.snapshot().messages;
+		expect(cloned[0]).not.toBe(first[0]);
+		expect(cloned).toEqual(first);
+	});
+
+	it("resolves request message copies to their transcript messages", async () => {
+		const model = new ScriptedModel([
+			() => [
+				{ type: "text-delta", text: "one" },
+				{ type: "finish", reason: "stop" },
+			],
+			() => [
+				{ type: "text-delta", text: "two" },
+				{ type: "finish", reason: "stop" },
+			],
+		]);
+		const seen: AgentMessage[][] = [];
+		const runtime = new AgentRuntime({
+			model,
+			agentId: "agent-1",
+			prepareTurn: async (context) => {
+				seen.push([...context.messages]);
+				return undefined;
+			},
+		});
+		await runtime.run("first");
+		await runtime.continue("second");
+
+		const [, secondTurn] = seen;
+		const transcript = readSnapshotMessagesShared(runtime.snapshot());
+		// Each turn gets fresh copies...
+		expect(secondTurn[0]).not.toBe(seen[0][0]);
+		// ...that resolve to the same stable transcript messages.
+		expect(resolveRequestMessageOrigin(secondTurn[0])).toBe(transcript[0]);
+		expect(resolveRequestMessageOrigin(seen[0][0])).toBe(transcript[0]);
+		expect(resolveRequestMessageOrigin(secondTurn[1])).toBe(transcript[1]);
+		// Messages that are not request copies resolve to themselves.
+		expect(resolveRequestMessageOrigin(transcript[0])).toBe(transcript[0]);
 	});
 });

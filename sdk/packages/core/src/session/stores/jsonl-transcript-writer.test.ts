@@ -66,6 +66,20 @@ describe("JsonlTranscriptWriter", () => {
 		expect(parsed?.systemPrompt).toBe("sys");
 	});
 
+	it("treats a message passed again as the same object as unchanged", () => {
+		const { write, read } = setup();
+		const first = msg(1);
+		write([first, msg(2)]);
+		// Stored transcript messages are immutable; an in-place edit to an
+		// object already written is not looked for.
+		first.content = "edited in place";
+		expect(write([first, msg(2)])).toEqual({ mode: "unchanged" });
+		expect(read()?.messages[0]?.content).toBe("message 1");
+		// A new object with changed content is detected.
+		write([{ ...first }, msg(2)]);
+		expect(read()?.messages[0]?.content).toBe("edited in place");
+	});
+
 	it("skips the write when nothing changed", () => {
 		const { path, write } = setup();
 		write([msg(1)], "sys");

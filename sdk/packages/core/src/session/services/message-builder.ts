@@ -77,8 +77,9 @@ interface TruncationCandidate {
 	byteLength: number;
 	minBytes: number;
 	makeMarker: (removed: number) => string;
-	get(): string;
-	set(value: string): void;
+	messageIndex: number;
+	/** Property path from the message to the string, e.g. `["content", 2, "text"]`. */
+	path: ReadonlyArray<string | number>;
 }
 
 export interface MessageBuilderOptions {
@@ -1271,31 +1272,52 @@ export class MessageBuilder {
 			return messages;
 		}
 
-		const next = messages.map((message) => {
-			if (!Array.isArray(message.content)) {
-				return { ...message };
+		// Copy-on-write: only the messages and blocks that are actually cut are
+		// copied, so untouched history keeps its object identity from turn to
+		// turn and identity-keyed caches downstream (token estimates, the
+		// incremental reindex) keep hitting. Copies are made before any write,
+		// so truncation never leaks into the caller's messages.
+		const next = messages.slice();
+		const copiedMessages = new Set<number>();
+		const copiedBlocks = new Set<string>();
+		const write = (candidate: TruncationCandidate, value: string): void => {
+			const index = candidate.messageIndex;
+			if (!copiedMessages.has(index)) {
+				const original = next[index];
+				next[index] = Array.isArray(original.content)
+					? { ...original, content: [...original.content] }
+					: { ...original };
+				copiedMessages.add(index);
 			}
-			return {
-				...message,
-				content: message.content.map((block) => {
-					const cloned = cloneContentBlockForMutation(block);
-					if (
-						block.type === "tool_result" &&
-						cloned.type === "tool_result" &&
-						Array.isArray(block.content) &&
-						Array.isArray(cloned.content)
-					) {
-						block.content.forEach((entry, index) => {
-							if (this.recoveryNotices.has(entry))
-								this.recoveryNotices.add(cloned.content[index] as object);
-						});
-					}
-					return cloned;
-				}),
-			};
-		});
+			const message = next[index];
+			if (candidate.path.length === 1) {
+				(message as { content: unknown }).content = value;
+				return;
+			}
+			const content = message.content as ContentBlock[];
+			const blockIndex = candidate.path[1] as number;
+			const blockKey = `${index}:${blockIndex}`;
+			if (!copiedBlocks.has(blockKey)) {
+				const block = content[blockIndex];
+				const cloned = cloneContentBlockForMutation(block);
+				if (
+					block.type === "tool_result" &&
+					cloned.type === "tool_result" &&
+					Array.isArray(block.content) &&
+					Array.isArray(cloned.content)
+				) {
+					block.content.forEach((entry, entryIndex) => {
+						if (this.recoveryNotices.has(entry))
+							this.recoveryNotices.add(cloned.content[entryIndex] as object);
+					});
+				}
+				content[blockIndex] = cloned;
+				copiedBlocks.add(blockKey);
+			}
+			setAtPath(content[blockIndex], candidate.path.slice(2), value);
+		};
 
-		const candidates = this.collectTruncationCandidates(next);
+		const candidates = this.collectTruncationCandidates(messages);
 		const retentionFloor = Math.floor(
 			this.maxTotalTextBytes / (2 * Math.max(1, candidates.length)),
 		);
@@ -1310,12 +1332,18 @@ export class MessageBuilder {
 			}
 			const overflow = totalBytes - this.maxTotalTextBytes;
 			const targetBytes = Math.max(minBytes, currentBytes - overflow);
+			const current = getAtPath(
+				next[candidate.messageIndex],
+				candidate.path,
+			) as string;
 			const truncated = truncateMiddleToBytes(
-				candidate.get(),
+				current,
 				targetBytes,
 				candidate.makeMarker,
 			);
-			candidate.set(truncated);
+			if (truncated !== current) {
+				write(candidate, truncated);
+			}
 			totalBytes -= currentBytes - utf8ByteLength(truncated);
 		}
 
@@ -1367,82 +1395,102 @@ export class MessageBuilder {
 	): TruncationCandidate[] {
 		const resultCandidates: TruncationCandidate[] = [];
 		const inputCandidates: TruncationCandidate[] = [];
-		for (const message of messages) {
+		const push = (
+			candidates: TruncationCandidate[],
+			text: string,
+			minBytes: number,
+			makeMarker: (removed: number) => string,
+			messageIndex: number,
+			path: ReadonlyArray<string | number>,
+		): void => {
+			candidates.push({
+				byteLength: utf8ByteLength(text),
+				minBytes,
+				makeMarker,
+				messageIndex,
+				path,
+			});
+		};
+		messages.forEach((message, i) => {
 			if (message.role === "assistant" && typeof message.content === "string") {
-				resultCandidates.push({
-					byteLength: utf8ByteLength(message.content),
-					minBytes: MIN_TOTAL_BUDGET_ASSISTANT_TEXT_BYTES,
-					makeMarker: TRUNCATE_ASSISTANT_TEXT_BUDGET_MARKER,
-					get: () => message.content as string,
-					set: (value) => {
-						message.content = value;
-					},
-				});
-				continue;
+				push(
+					resultCandidates,
+					message.content,
+					MIN_TOTAL_BUDGET_ASSISTANT_TEXT_BYTES,
+					TRUNCATE_ASSISTANT_TEXT_BUDGET_MARKER,
+					i,
+					["content"],
+				);
+				return;
 			}
 			if (!Array.isArray(message.content)) {
-				continue;
+				return;
 			}
-			for (const block of message.content) {
+			message.content.forEach((block, j) => {
 				if (block.type === "tool_use") {
-					collectNestedStringCandidates(block.input, inputCandidates);
-					continue;
+					collectNestedStringCandidates(block.input, inputCandidates, i, [
+						"content",
+						j,
+						"input",
+					]);
+					return;
 				}
 				if (message.role === "assistant" && block.type === "text") {
-					resultCandidates.push({
-						byteLength: utf8ByteLength(block.text),
-						minBytes: MIN_TOTAL_BUDGET_ASSISTANT_TEXT_BYTES,
-						makeMarker: TRUNCATE_ASSISTANT_TEXT_BUDGET_MARKER,
-						get: () => block.text,
-						set: (value) => {
-							block.text = value;
-						},
-					});
-					continue;
+					push(
+						resultCandidates,
+						block.text,
+						MIN_TOTAL_BUDGET_ASSISTANT_TEXT_BYTES,
+						TRUNCATE_ASSISTANT_TEXT_BUDGET_MARKER,
+						i,
+						["content", j, "text"],
+					);
+					return;
 				}
 				if (block.type !== "tool_result") {
-					continue;
+					return;
 				}
 				if (typeof block.content === "string") {
-					resultCandidates.push({
-						byteLength: utf8ByteLength(block.content),
-						minBytes: MIN_TOTAL_BUDGET_TOOL_RESULT_BYTES,
-						makeMarker: TRUNCATE_MARKER_BUDGET,
-						get: () => block.content as string,
-						set: (value) => {
-							block.content = value;
-						},
-					});
-					continue;
+					push(
+						resultCandidates,
+						block.content,
+						MIN_TOTAL_BUDGET_TOOL_RESULT_BYTES,
+						TRUNCATE_MARKER_BUDGET,
+						i,
+						["content", j, "content"],
+					);
+					return;
 				}
-				for (const entry of block.content) {
-					if (this.recoveryNotices.has(entry)) continue;
+				block.content.forEach((entry, k) => {
+					if (this.recoveryNotices.has(entry)) return;
 					if (entry.type === "text") {
-						resultCandidates.push({
-							byteLength: utf8ByteLength(entry.text),
-							minBytes: MIN_TOTAL_BUDGET_TOOL_RESULT_BYTES,
-							makeMarker: TRUNCATE_MARKER_BUDGET,
-							get: () => entry.text,
-							set: (value) => {
-								entry.text = value;
-							},
-						});
+						push(
+							resultCandidates,
+							entry.text,
+							MIN_TOTAL_BUDGET_TOOL_RESULT_BYTES,
+							TRUNCATE_MARKER_BUDGET,
+							i,
+							["content", j, "content", k, "text"],
+						);
 					} else if (entry.type === "file") {
-						resultCandidates.push({
-							byteLength: utf8ByteLength(entry.content),
-							minBytes: MIN_TOTAL_BUDGET_TOOL_RESULT_BYTES,
-							makeMarker: TRUNCATE_MARKER_BUDGET,
-							get: () => entry.content,
-							set: (value) => {
-								entry.content = value;
-							},
-						});
+						push(
+							resultCandidates,
+							entry.content,
+							MIN_TOTAL_BUDGET_TOOL_RESULT_BYTES,
+							TRUNCATE_MARKER_BUDGET,
+							i,
+							["content", j, "content", k, "content"],
+						);
 					} else if (isStructuredToolResultEntry(entry)) {
-						collectNestedStringCandidates(entry, resultCandidates);
+						collectNestedStringCandidates(entry, resultCandidates, i, [
+							"content",
+							j,
+							"content",
+							k,
+						]);
 					}
-				}
-			}
-		}
+				});
+			});
+		});
 		// Tool results and assistant text truncate first; model-generated
 		// tool_use arguments are a last resort because some providers
 		// revalidate or replay them. All three being candidates keeps the
@@ -1679,6 +1727,24 @@ function truncateMiddleByChars(
 	return `${start}${marker}${end}`;
 }
 
+/**
+ * Budget truncation cuts the same oversized strings to the same targets on
+ * every turn once the history exceeds the request budget. Results are
+ * memoized by source string, target and marker, so each turn reuses the
+ * previous turn's string instead of searching for the cut again. Bounded by
+ * total source characters, oldest first.
+ */
+const BYTE_TRUNCATION_MEMO_MAX_CHARS = 16 * 1024 * 1024;
+const byteTruncationMemo = new Map<
+	string,
+	{
+		maxBytes: number;
+		makeMarker: (removed: number) => string;
+		value: string;
+	}
+>();
+let byteTruncationMemoChars = 0;
+
 function truncateMiddleToBytes(
 	text: string,
 	maxBytes: number,
@@ -1687,15 +1753,50 @@ function truncateMiddleToBytes(
 	if (utf8ByteLength(text) <= maxBytes) {
 		return text;
 	}
-	// Binary search the largest char-length whose UTF-8 byte length fits.
+	const memo = byteTruncationMemo.get(text);
+	if (memo && memo.maxBytes === maxBytes && memo.makeMarker === makeMarker) {
+		return memo.value;
+	}
+	const value = searchMiddleTruncationToBytes(text, maxBytes, makeMarker);
+	if (!memo) {
+		byteTruncationMemoChars += text.length;
+	}
+	byteTruncationMemo.set(text, { maxBytes, makeMarker, value });
+	while (byteTruncationMemoChars > BYTE_TRUNCATION_MEMO_MAX_CHARS) {
+		const oldest = byteTruncationMemo.keys().next();
+		if (oldest.done) break;
+		byteTruncationMemo.delete(oldest.value);
+		byteTruncationMemoChars -= oldest.value.length;
+	}
+	return value;
+}
+
+function searchMiddleTruncationToBytes(
+	text: string,
+	maxBytes: number,
+	makeMarker: (removed: number) => string,
+): string {
+	// A cut with a budget of `m` chars is at least `m - 1` chars long (the
+	// halves round down), and every char is at least one UTF-8 byte, so no
+	// budget above `maxBytes + 1` can fit. Try the two widest budgets first:
+	// for single-byte text (the common case) one of them is the answer, which
+	// is the same answer the full search below would find.
 	let low = 0;
-	let high = text.length;
+	let high = Math.min(text.length, maxBytes + 1);
+	for (let attempt = 0; attempt < 2 && high >= low; attempt++) {
+		const candidate = truncateMiddleByChars(text, high, makeMarker);
+		if (Buffer.byteLength(candidate, "utf8") <= maxBytes) {
+			return candidate;
+		}
+		high -= 1;
+	}
+	// Binary search the largest char-length whose UTF-8 byte length fits.
 	// Even the truncation marker may exceed the remaining byte budget.
 	let best = "";
 	while (low <= high) {
 		const mid = (low + high) >>> 1;
 		const candidate = truncateMiddleByChars(text, mid, makeMarker);
-		if (utf8ByteLength(candidate) <= maxBytes) {
+		if (Buffer.byteLength(candidate, "utf8") <= maxBytes) {
 			best = candidate;
 			low = mid + 1;
 		} else {
@@ -1793,23 +1894,25 @@ function countNestedStringBytes(value: unknown): number {
 function collectNestedStringCandidates(
 	container: unknown,
 	candidates: TruncationCandidate[],
+	messageIndex: number,
+	path: ReadonlyArray<string | number>,
 ): void {
+	const visit = (item: unknown, key: string | number): void => {
+		const itemPath = [...path, key];
+		if (typeof item === "string") {
+			candidates.push({
+				byteLength: utf8ByteLength(item),
+				minBytes: MIN_TOTAL_BUDGET_TOOL_RESULT_BYTES,
+				makeMarker: TRUNCATE_MARKER_BUDGET,
+				messageIndex,
+				path: itemPath,
+			});
+		} else {
+			collectNestedStringCandidates(item, candidates, messageIndex, itemPath);
+		}
+	};
 	if (Array.isArray(container)) {
-		container.forEach((item, index) => {
-			if (typeof item === "string") {
-				candidates.push({
-					byteLength: utf8ByteLength(item),
-					minBytes: MIN_TOTAL_BUDGET_TOOL_RESULT_BYTES,
-					makeMarker: TRUNCATE_MARKER_BUDGET,
-					get: () => container[index] as string,
-					set: (value) => {
-						container[index] = value;
-					},
-				});
-			} else {
-				collectNestedStringCandidates(item, candidates);
-			}
-		});
+		container.forEach((item, index) => visit(item, index));
 		return;
 	}
 	if (container !== null && typeof container === "object") {
@@ -1818,22 +1921,32 @@ function collectNestedStringCandidates(
 		}
 		const record = container as Record<string, unknown>;
 		for (const key of Object.keys(record)) {
-			const item = record[key];
-			if (typeof item === "string") {
-				candidates.push({
-					byteLength: utf8ByteLength(item),
-					minBytes: MIN_TOTAL_BUDGET_TOOL_RESULT_BYTES,
-					makeMarker: TRUNCATE_MARKER_BUDGET,
-					get: () => record[key] as string,
-					set: (value) => {
-						record[key] = value;
-					},
-				});
-			} else {
-				collectNestedStringCandidates(item, candidates);
-			}
+			visit(record[key], key);
 		}
 	}
+}
+
+function getAtPath(
+	root: unknown,
+	path: ReadonlyArray<string | number>,
+): unknown {
+	let node = root;
+	for (const key of path) {
+		node = (node as Record<string | number, unknown>)[key];
+	}
+	return node;
+}
+
+function setAtPath(
+	root: unknown,
+	path: ReadonlyArray<string | number>,
+	value: unknown,
+): void {
+	let node = root as Record<string | number, unknown>;
+	for (let i = 0; i < path.length - 1; i++) {
+		node = node[path[i]] as Record<string | number, unknown>;
+	}
+	node[path[path.length - 1]] = value;
 }
 
 function deepCloneJsonLike(value: unknown): unknown {
