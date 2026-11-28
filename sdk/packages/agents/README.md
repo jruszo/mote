@@ -192,7 +192,8 @@ new Agent({
 	tools: [/* ... */],
 	hooks: {
 		beforeModel({ request }) {
-			// mutate messages/tools/options before the model call
+			// return replacement messages/tools/options; request messages are
+			// frozen, so in-place edits throw
 			return { options: { temperature: 0.2 } };
 		},
 		beforeTool({ tool, input }) {

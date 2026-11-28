@@ -93,19 +93,24 @@ describe("SessionRuntime provider request build", () => {
 		expect(JSON.stringify(toolResult?.content)).toContain("value for a");
 	});
 
-	it("rebuilds from the edited request when a hook edits it in place", async () => {
+	it("rebuilds from the messages a hook returns", async () => {
 		const build = vi.spyOn(MessageBuilder.prototype, "buildForApi");
 		const seen: AgentMessage[][] = [];
 		const session = createSession(
 			{
 				hooks: {
-					beforeModel: async ({ request }) => {
-						const part = request.messages[0]?.content[0];
-						if (part && "text" in part) {
-							(part as { text: string }).text = "edited by hook";
-						}
-						return undefined;
-					},
+					beforeModel: async ({ request }) => ({
+						messages: request.messages.map((message, index) =>
+							index === 0
+								? {
+										...message,
+										content: [
+											{ type: "text" as const, text: "edited by hook" },
+										],
+									}
+								: message,
+						),
+					}),
 				},
 			},
 			seen,
@@ -117,12 +122,37 @@ describe("SessionRuntime provider request build", () => {
 		}
 
 		expect(seen).toHaveLength(2);
-		// The in-place edit is detected, so each request is built again from
-		// the edited messages and the model sees the edit.
+		// The returned messages differ from the prepareTurn build's input, so
+		// each request is built again from them and the model sees the edit.
 		expect(build).toHaveBeenCalledTimes(4);
 		expect(textOf(seen[0][0])).toContain("edited by hook");
 		expect(textOf(seen[1][0])).toContain("edited by hook");
 		// The transcript itself is not changed by the edit.
+		expect(JSON.stringify(session.getMessages()[0])).toContain("look it up");
+	});
+
+	it("rejects in-place edits to request messages", async () => {
+		const seen: AgentMessage[][] = [];
+		const session = createSession(
+			{
+				hooks: {
+					beforeModel: async ({ request }) => {
+						const part = request.messages[0]?.content[0];
+						(part as { text: string }).text = "edited in place";
+						return undefined;
+					},
+				},
+			},
+			seen,
+		);
+		try {
+			// The edit throws inside the hook; the run reports it as its error.
+			const result = await session.run("look it up");
+			expect(result.text).toMatch(/read only property/i);
+		} finally {
+			await session.shutdown();
+		}
+		expect(seen).toHaveLength(0);
 		expect(JSON.stringify(session.getMessages()[0])).toContain("look it up");
 	});
 

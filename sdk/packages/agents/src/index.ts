@@ -55,5 +55,4 @@ export {
 	createAgent,
 	createAgentRuntime,
 	readSnapshotMessagesShared,
-	resolveRequestMessageOrigin,
 } from "./agent-runtime";

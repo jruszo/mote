@@ -95,11 +95,8 @@ source in the benchmark):
   object output held twice (raw + JSON), plus an 8k truncated copy and a 2k
   budget cut (bounded memos): about 2.3× the output size. Removing the
   duplicate means one canonical representation.
-- **Request copies per turn.** The agents runtime copies the whole transcript
-  (one level deep) for every model request and again when a `beforeModel`
-  hook returns messages. That is several thousand short-lived objects per
-  turn at 4,000 messages. Copy-on-write request messages would remove most
-  of the remaining per-turn garbage.
+- ~~**Request copies per turn.**~~ Done (change 11): requests share frozen
+  transcript messages instead of copying the transcript twice per turn.
 - **Compaction is projection-only.** The canonical prefix stays in memory
   forever, and each turn re-hashes the compacted prefix (SHA-256 over JSON)
   and deep-copies it with `JSON.parse(JSON.stringify(...))`
@@ -238,6 +235,56 @@ Fixes:
 - **Heap snapshot option.** `--heap-snapshot <file>` (with `--single`)
   writes a V8-format snapshot after the run, which can be opened in Chrome
   DevTools.
+
+### Shared, frozen request messages (change 11)
+
+The agents runtime used to copy the whole transcript, one level deep, for
+every model request and again when a `beforeModel` hook returned messages
+(Core's always does). It now freezes transcript messages one level deep
+(message, content array, parts, metadata, model info, metrics) when they
+become visible, and requests share them:
+
+- `AgentModelRequest.messages` and the `prepareTurn` context carry the
+  transcript's own frozen messages.
+- Messages returned by hooks or `prepareTurn` are used as-is when frozen.
+  Unfrozen ones (a hook's own objects) are copied once and frozen, so the
+  hook keeps ownership of what it returned.
+- **Contract change:** hooks and `prepareTurn` change the request by
+  returning new messages. An in-place edit now throws a `TypeError`;
+  previously it silently changed only that request's copy. Nothing in the
+  monorepo edited request messages in place. The shared types and the
+  plugin and hook docs say so.
+- Core's request-unchanged check is now identity-only (same array, same
+  frozen elements). The origin tracking (`resolveRequestMessageOrigin`)
+  and the shallow comparison added for change 10 are gone.
+- Snapshots still hand readers a mutable copy (`snapshot.messages`, on
+  first read).
+
+A/B against change 10, alternating runs of each version (1,000 turns, four
+runs each):
+
+| Metric | Change 10 | Change 11 | Change |
+|---|---:|---:|---:|
+| Peak memory in use | 612–623 MB | 557–559 MB | -10% |
+| Allocator footprint after GC | 574–588 MB | 513–540 MB | -9% |
+| Live heap growth after GC | 162–166 MB | 158 MB | -4% |
+| Wall time | 11.9–12.1 s | 10.5–13.0 s | no change (noise) |
+
+At 2,000 turns (two alternating runs each): peak 1385 and 1422 MB → 1327
+and 1338 MB (about -5%), wall time 72.2 and 87.1 s → 67.1 and 82.7 s (about
+-6%), live growth 302–312 MB → 302–304 MB. The relative gain is smaller
+because retained memory is a larger share of the peak at that size. At
+200 turns: 406 ms and 293 MB peak (change 10: 437 ms, 297 MB).
+
+An earlier experiment that skipped request copies entirely (unsafe)
+measured -14% peak at 1,000 turns, so this captures most of the available
+gain.
+
+One run of a separate 3-run 2,000-turn batch
+(`benchmarks/memory-2000turns-cow.json`) peaked at 2,919 MB, against
+1,362–1,414 MB for the others. The four alternating runs above did not
+reproduce it, and its cause is not known. Treat single-run peaks at this
+size with caution.
 
 ## Measuring
 

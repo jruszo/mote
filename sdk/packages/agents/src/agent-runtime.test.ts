@@ -21,11 +21,7 @@ import {
 	TOOL_REJECTION_SUFFIX,
 } from "@cline/shared";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import {
-	AgentRuntime,
-	readSnapshotMessagesShared,
-	resolveRequestMessageOrigin,
-} from "./index";
+import { AgentRuntime, readSnapshotMessagesShared } from "./index";
 
 beforeEach(() => {
 	resetSdkErrorRateLimiterForTests();
@@ -5218,7 +5214,7 @@ describe("AgentRuntime snapshot transcript", () => {
 		expect(cloned).toEqual(first);
 	});
 
-	it("resolves request message copies to their transcript messages", async () => {
+	it("shares frozen transcript messages with model requests", async () => {
 		const model = new ScriptedModel([
 			() => [
 				{ type: "text-delta", text: "one" },
@@ -5241,15 +5237,53 @@ describe("AgentRuntime snapshot transcript", () => {
 		await runtime.run("first");
 		await runtime.continue("second");
 
-		const [, secondTurn] = seen;
 		const transcript = readSnapshotMessagesShared(runtime.snapshot());
-		// Each turn gets fresh copies...
-		expect(secondTurn[0]).not.toBe(seen[0][0]);
-		// ...that resolve to the same stable transcript messages.
-		expect(resolveRequestMessageOrigin(secondTurn[0])).toBe(transcript[0]);
-		expect(resolveRequestMessageOrigin(seen[0][0])).toBe(transcript[0]);
-		expect(resolveRequestMessageOrigin(secondTurn[1])).toBe(transcript[1]);
-		// Messages that are not request copies resolve to themselves.
-		expect(resolveRequestMessageOrigin(transcript[0])).toBe(transcript[0]);
+		// No per-turn copy: both turns see the transcript's own objects.
+		expect(seen[1][0]).toBe(transcript[0]);
+		expect(seen[0][0]).toBe(transcript[0]);
+		expect(seen[1][1]).toBe(transcript[1]);
+		// They are frozen, so an in-place edit fails instead of corrupting
+		// history.
+		expect(Object.isFrozen(transcript[0])).toBe(true);
+		expect(Object.isFrozen(transcript[0].content)).toBe(true);
+		expect(() => {
+			(transcript[0].content[0] as { text: string }).text = "edited";
+		}).toThrow(TypeError);
+	});
+
+	it("copies a hook's own messages once instead of freezing them", async () => {
+		const model = new ScriptedModel([
+			() => [
+				{ type: "text-delta", text: "ok" },
+				{ type: "finish", reason: "stop" },
+			],
+		]);
+		const replacement: AgentMessage = {
+			id: "replacement",
+			role: "user",
+			content: [{ type: "text", text: "rewritten" }],
+			createdAt: 1,
+		};
+		let requestMessages: readonly AgentMessage[] = [];
+		const runtime = new AgentRuntime({
+			model: {
+				stream: (request) => {
+					requestMessages = request.messages;
+					return model.stream(request);
+				},
+			},
+			agentId: "agent-1",
+			hooks: {
+				beforeModel: async () => ({ messages: [replacement] }),
+			},
+		});
+		await runtime.run("hello");
+
+		expect(requestMessages).toHaveLength(1);
+		expect(requestMessages[0]).not.toBe(replacement);
+		expect(requestMessages[0]).toEqual(replacement);
+		expect(Object.isFrozen(requestMessages[0])).toBe(true);
+		// The hook keeps ownership of the object it returned.
+		expect(Object.isFrozen(replacement)).toBe(false);
 	});
 });

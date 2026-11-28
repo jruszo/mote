@@ -21,11 +21,7 @@
 
 import { randomUUID } from "node:crypto";
 import type { AgentRuntime } from "@cline/agents";
-import {
-	createAgentRuntime,
-	readSnapshotMessagesShared,
-	resolveRequestMessageOrigin,
-} from "@cline/agents";
+import { createAgentRuntime, readSnapshotMessagesShared } from "@cline/agents";
 import {
 	type AgentConfig,
 	type AgentEvent,
@@ -1280,17 +1276,15 @@ export class SessionRuntime {
 		}
 
 		return async (context) => {
-			// Request messages are fresh copies every turn. Converting through
-			// the transcript message each was copied from reuses one stable
-			// converted object per message, so the per-message caches in
-			// compaction (token estimates) and MessageBuilder (incremental
-			// reindex) keep hitting instead of starting over every turn.
-			const messages = context.messages.map((message) => {
-				const origin = resolveRequestMessageOrigin(message);
-				return origin === message
-					? agentMessageToMessageWithMetadata(message)
-					: sharedAgentMessageToMessageWithMetadata(origin);
-			});
+			// Request messages are the runtime's frozen transcript messages, the
+			// same objects every turn. Converting each once (memoized) keeps the
+			// per-message caches in compaction (token estimates) and
+			// MessageBuilder (incremental reindex) hitting turn after turn.
+			const messages = context.messages.map((message) =>
+				Object.isFrozen(message)
+					? sharedAgentMessageToMessageWithMetadata(message)
+					: agentMessageToMessageWithMetadata(message),
+			);
 			const apiMessages = await this.prepareProviderMessagesForApi(messages);
 			// The beforeModel bridge builds the provider request from these same
 			// messages; remember this build so it can be reused when nothing
@@ -1744,18 +1738,13 @@ function tryGetModelInfo(config: AgentConfig): ModelInfo | undefined {
 }
 
 /**
- * A provider-request build made in the `prepareTurn` bridge, with what is
- * needed to prove later that the request it was built from is unchanged.
+ * A provider-request build made in the `prepareTurn` bridge and the request
+ * it was built from.
  */
 interface RequestBuild {
 	requestMessages: readonly AgentMessage[];
 	/** The request's elements at build time. */
 	items: readonly AgentMessage[];
-	/**
-	 * What each element must still match: its transcript origin (immutable)
-	 * when it is a request copy, else a shallow snapshot taken at build time.
-	 */
-	baselines: readonly AgentMessage[];
 	apiMessages: readonly MessageWithMetadata[];
 }
 
@@ -1763,27 +1752,14 @@ function recordRequestBuild(
 	requestMessages: readonly AgentMessage[],
 	apiMessages: readonly MessageWithMetadata[],
 ): RequestBuild {
-	return {
-		requestMessages,
-		items: requestMessages.slice(),
-		baselines: requestMessages.map((message) => {
-			const origin = resolveRequestMessageOrigin(message);
-			if (origin !== message) return origin;
-			return {
-				...message,
-				content: message.content.map((part) => ({ ...part })),
-			};
-		}),
-		apiMessages,
-	};
+	return { requestMessages, items: requestMessages.slice(), apiMessages };
 }
 
 /**
  * True when `messages` is the request a build was made from and nothing has
- * edited it since: same array, same elements, and every element still
- * shallow-equal (message fields, its content parts and their fields) to
- * what it was. Edits through nested objects are shared with the transcript
- * itself and are not looked for.
+ * changed it since: same array, same elements, all frozen. The runtime
+ * freezes every request message, so a hook can only change the request by
+ * returning new messages, which this detects by identity.
  */
 function isUnchangedRequest(
 	messages: readonly AgentMessage[],
@@ -1792,43 +1768,10 @@ function isUnchangedRequest(
 	if (messages !== build.requestMessages) return false;
 	if (messages.length !== build.items.length) return false;
 	for (let i = 0; i < messages.length; i++) {
-		if (messages[i] !== build.items[i]) return false;
-		if (!shallowEquivalent(messages[i], build.baselines[i], 3)) return false;
+		const message = messages[i];
+		if (message !== build.items[i] || !Object.isFrozen(message)) return false;
 	}
 	return true;
-}
-
-function shallowEquivalent(a: unknown, b: unknown, depth: number): boolean {
-	if (a === b) return true;
-	if (depth === 0) return false;
-	if (typeof a !== "object" || typeof b !== "object" || !a || !b) {
-		return false;
-	}
-	if (Array.isArray(a) || Array.isArray(b)) {
-		if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
-			return false;
-		}
-		for (let i = 0; i < a.length; i++) {
-			if (!shallowEquivalent(a[i], b[i], depth - 1)) return false;
-		}
-		return true;
-	}
-	// Keys holding `undefined` count as absent: request copies always carry
-	// `metadata`, `modelInfo` and `metrics`, even when the source has none.
-	// Runs over the whole request every turn, so no key arrays are built.
-	const left = a as Record<string, unknown>;
-	const right = b as Record<string, unknown>;
-	let definedKeys = 0;
-	for (const key in left) {
-		const value = left[key];
-		if (value === undefined) continue;
-		definedKeys++;
-		if (!shallowEquivalent(value, right[key], depth - 1)) return false;
-	}
-	for (const key in right) {
-		if (right[key] !== undefined) definedKeys--;
-	}
-	return definedKeys === 0;
 }
 
 /**
@@ -1847,6 +1790,7 @@ function requestMessagesFromApiMessages(
 				role: message.role,
 				content: message.content,
 			});
+			for (const agentMessage of converted) freezeRequestMessage(agentMessage);
 			requestMessagesByApiMessage.set(message, converted);
 		}
 		return converted;
@@ -1856,10 +1800,20 @@ function requestMessagesFromApiMessages(
 /**
  * Request messages per `buildForApi` message. MessageBuilder reuses the
  * projection of unchanged history, so most of each turn's request converts
- * from cache. Safe to share: the runtime copies `beforeModel` results before
- * using them.
+ * from cache. They are frozen, so the runtime uses them as-is instead of
+ * copying them, and nothing can change a cached one.
  */
 const requestMessagesByApiMessage = new WeakMap<
 	MessageWithMetadata,
 	AgentMessage[]
 >();
+
+/** Freeze a request message one level deep, as the agents runtime does. */
+function freezeRequestMessage(message: AgentMessage): void {
+	for (const part of message.content) Object.freeze(part);
+	Object.freeze(message.content);
+	if (message.metadata) Object.freeze(message.metadata);
+	if (message.modelInfo) Object.freeze(message.modelInfo);
+	if (message.metrics) Object.freeze(message.metrics);
+	Object.freeze(message);
+}

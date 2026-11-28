@@ -361,21 +361,6 @@ export function readSnapshotMessagesShared(
 	return snapshotMessageSources.get(snapshot) ?? snapshot.messages;
 }
 
-/**
- * The transcript message a model-request message was copied from, or the
- * message itself when it is not such a copy. Request messages are fresh
- * copies on every turn; the transcript message behind one is stable and
- * never mutated, so in-process consumers that see the request first (the
- * Core `prepareTurn` bridge) can key per-message caches on it. Only valid
- * while the copy is unmodified, so resolve before anything else touches the
- * request. The result is shared and must be treated as read-only.
- */
-export function resolveRequestMessageOrigin(
-	message: AgentMessage,
-): AgentMessage {
-	return requestMessageOrigins.get(message) ?? message;
-}
-
 export class AgentRuntimeAbortError extends Error {
 	readonly reason?: unknown;
 
@@ -483,21 +468,40 @@ function cloneMessage(message: AgentMessage): AgentMessage {
 	};
 }
 
-/** Transcript message each model-request copy was made from. */
-const requestMessageOrigins = new WeakMap<AgentMessage, AgentMessage>();
+/**
+ * Freeze a message one level deep: the message, its content array, each part,
+ * and its metadata, model info and metrics. Transcript messages are never
+ * changed once added, so freezing them lets model requests, hooks and
+ * `prepareTurn` share them instead of receiving a copy of the whole
+ * transcript on every turn, and turns an accidental in-place edit into an
+ * immediate `TypeError` instead of silent history corruption. Values nested
+ * deeper (tool inputs and outputs) are not frozen.
+ */
+function freezeMessage(message: AgentMessage): AgentMessage {
+	if (Object.isFrozen(message)) {
+		return message;
+	}
+	for (const part of message.content) {
+		Object.freeze(part);
+	}
+	Object.freeze(message.content);
+	if (message.metadata) Object.freeze(message.metadata);
+	if (message.modelInfo) Object.freeze(message.modelInfo);
+	if (message.metrics) Object.freeze(message.metrics);
+	return Object.freeze(message);
+}
 
 /**
- * Copies of transcript messages for a model request, each remembering the
- * transcript message it was copied from (see `resolveRequestMessageOrigin`).
+ * Messages a request can use as-is: frozen messages are shared, anything
+ * else (a hook's own objects) is copied once and frozen, so the caller keeps
+ * ownership of what it passed in.
  */
-function cloneTranscriptForRequest(
+function shareOrCopyMessages(
 	messages: readonly AgentMessage[],
 ): AgentMessage[] {
-	return messages.map((message) => {
-		const copy = cloneMessage(message);
-		requestMessageOrigins.set(copy, message);
-		return copy;
-	});
+	return messages.map((message) =>
+		Object.isFrozen(message) ? message : freezeMessage(cloneMessage(message)),
+	);
 }
 
 function usageDelta(
@@ -812,6 +816,9 @@ export class AgentRuntime {
 		if (cached && cached.source === source && cached.length === source.length) {
 			return cached.items;
 		}
+		// Freeze whatever entered the transcript since the last view, so the
+		// shared list can be handed to requests, hooks and readers as-is.
+		for (const message of source) freezeMessage(message);
 		const items = source.slice();
 		this.messageListView = { source, length: source.length, items };
 		return items;
@@ -1783,7 +1790,9 @@ export class AgentRuntime {
 		});
 		let request: AgentModelRequest = {
 			systemPrompt: this.config.systemPrompt,
-			messages: cloneTranscriptForRequest(this.state.messages),
+			// Shared, frozen transcript messages: hooks and `prepareTurn` return
+			// new messages instead of editing these in place.
+			messages: [...this.currentMessageList()],
 			tools: [...this.tools.values()].map<AgentToolDefinition>((tool) => ({
 				name: tool.name,
 				description: tool.description,
@@ -1804,7 +1813,10 @@ export class AgentRuntime {
 		if (pendingUserMessage) {
 			request = {
 				...request,
-				messages: [...request.messages, ...cloneMessages([pendingUserMessage])],
+				messages: [
+					...request.messages,
+					...shareOrCopyMessages([pendingUserMessage]),
+				],
 			};
 		}
 
@@ -1819,7 +1831,10 @@ export class AgentRuntime {
 			this.throwIfAborted();
 			this.applyStopControl(result);
 			if (result?.messages) {
-				request = { ...request, messages: cloneMessages(result.messages) };
+				request = {
+					...request,
+					messages: shareOrCopyMessages(result.messages),
+				};
 			}
 			if (result?.tools) {
 				request = { ...request, tools: [...result.tools] };
@@ -2416,7 +2431,7 @@ export class AgentRuntime {
 
 		let next = request;
 		if (result.messages) {
-			next = { ...next, messages: cloneMessages(result.messages) };
+			next = { ...next, messages: shareOrCopyMessages(result.messages) };
 		}
 		if (result.systemPrompt !== undefined) {
 			next = { ...next, systemPrompt: result.systemPrompt };

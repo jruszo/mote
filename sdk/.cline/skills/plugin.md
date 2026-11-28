@@ -253,7 +253,7 @@ const plugin: AgentPlugin = {
 | ------------- | ---------------------------------------------------------- | ------------------ | ------------------------------------------------------ |
 | `beforeRun`   | Before the runtime loop starts (one user turn)             | Yes                | Greet, log, attach session metadata                    |
 | `afterRun`    | After the runtime loop finishes (success, abort, or fail)  | No                 | Notifications, metrics, persistent logs                |
-| `beforeModel` | Before each model request                                  | Yes (mutate req)   | Inject context, last-mile prompt edits                 |
+| `beforeModel` | Before each model request                                  | Yes (return new)   | Inject context, last-mile prompt edits                 |
 | `afterModel`  | After each model response, before tool execution           | Yes                | Block based on model output                            |
 | `beforeTool`  | Before each tool execution                                 | Yes (`{ stop }`)   | Audit, redact, block dangerous tools                   |
 | `afterTool`   | After each tool execution                                  | Can replace result | Post-process, redact secrets in tool output            |
@@ -321,7 +321,7 @@ api.registerMessageBuilder({
 
 Multiple builders run in registration order; the output of one is the input of the next.
 
-**When to use `beforeModel` instead.** Reach for the `beforeModel` hook only if you need the runtime snapshot or want to mutate the request object itself. Pure message rewrites belong in a builder.
+**When to use `beforeModel` instead.** Reach for the `beforeModel` hook only if you need the runtime snapshot or the exact runtime request. Request messages are frozen: change them by returning replacement `messages`, `tools` or `options` (an in-place edit throws a `TypeError`). Pure message rewrites belong in a builder.
 
 ---
 

@@ -1,0 +1,105 @@
+{
+  "label": "cow",
+  "runtime": "bun 1.4.2",
+  "options": {
+    "turns": 2000,
+    "deltas": 150,
+    "deltaChars": 24,
+    "toolChars": 30000,
+    "persist": true
+  },
+  "runs": [
+    {
+      "wallMs": 68114,
+      "peakHeapUsedMB": 2919.2,
+      "peakRssMB": 2898.5,
+      "retainedHeapMB": 2031,
+      "liveGrowthMB": 303.8,
+      "baselineHeapMB": 200.6,
+      "earlyTurnMs": 1.9,
+      "lateTurnMs": 71.8,
+      "heapCurveMB": [
+        293.2,
+        347.2,
+        379.1,
+        459.8,
+        556.7,
+        911.3,
+        1919,
+        2515.6,
+        2225.1
+      ],
+      "persistedFileBytes": 70096432,
+      "transcriptMessages": 4000
+    },
+    {
+      "wallMs": 82309,
+      "peakHeapUsedMB": 1413.6,
+      "peakRssMB": 1413.1,
+      "retainedHeapMB": 1220.3,
+      "liveGrowthMB": 300,
+      "baselineHeapMB": 199.1,
+      "earlyTurnMs": 2.1,
+      "lateTurnMs": 84,
+      "heapCurveMB": [
+        293.9,
+        349.3,
+        378.6,
+        458,
+        529.3,
+        917.3,
+        1051.4,
+        978.2,
+        1105.2
+      ],
+      "persistedFileBytes": 70096432,
+      "transcriptMessages": 4000
+    },
+    {
+      "wallMs": 82521,
+      "peakHeapUsedMB": 1361.7,
+      "peakRssMB": 1359.5,
+      "retainedHeapMB": 1250.1,
+      "liveGrowthMB": 292.1,
+      "baselineHeapMB": 202.3,
+      "earlyTurnMs": 2,
+      "lateTurnMs": 84.5,
+      "heapCurveMB": [
+        290.1,
+        346.8,
+        377.2,
+        454.2,
+        530.8,
+        890.6,
+        929.7,
+        1020.3,
+        1133.1
+      ],
+      "persistedFileBytes": 70096432,
+      "transcriptMessages": 4000
+    }
+  ],
+  "median": {
+    "wallMs": 82309,
+    "peakHeapUsedMB": 1413.6,
+    "peakRssMB": 1413.1,
+    "retainedHeapMB": 1250.1,
+    "liveGrowthMB": 300,
+    "baselineHeapMB": 200.6,
+    "earlyTurnMs": 2,
+    "lateTurnMs": 84,
+    "heapCurveMB": [
+      293.9,
+      349.3,
+      378.6,
+      458,
+      529.3,
+      917.3,
+      1051.4,
+      978.2,
+      1105.2
+    ],
+    "persistedFileBytes": 70096432,
+    "transcriptMessages": 4000
+  }
+}
