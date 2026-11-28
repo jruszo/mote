@@ -159,7 +159,7 @@ describe("starting SSH sessions", () => {
 			handleChatSessionCommand(ctx, { action: "start", config }),
 		).resolves.toMatchObject({ sessionId, environmentId });
 
-		expect(readMessages).toHaveBeenCalledWith(sessionId);
+		expect(readMessages).toHaveBeenCalledWith(sessionId, { view: "active" });
 		expect(start).toHaveBeenCalledOnce();
 		expect(start).toHaveBeenCalledWith(
 			expect.objectContaining({
@@ -1115,7 +1115,6 @@ describe("first-send connection updates", () => {
 			{ role: "user", content: "first prompt" },
 			{ role: "assistant", content: "first response" },
 		]);
-		const readSessionCompactionState = vi.fn(async () => undefined);
 		const stop = vi.fn(async () => undefined);
 		const sessionId = "session-connection-test";
 		const start = vi.fn(async (_input?: unknown) => ({ sessionId }));
@@ -1142,7 +1141,6 @@ describe("first-send connection updates", () => {
 				{
 					get,
 					readMessages,
-					readSessionCompactionState,
 					send,
 					start,
 					stop,
@@ -1157,7 +1155,6 @@ describe("first-send connection updates", () => {
 		return {
 			ctx,
 			readMessages,
-			readSessionCompactionState,
 			send,
 			sessionId,
 			start,
@@ -1519,7 +1516,7 @@ describe("first-send connection updates", () => {
 			},
 		});
 
-		expect(readMessages).toHaveBeenCalledWith(sessionId);
+		expect(readMessages).toHaveBeenCalledWith(sessionId, { view: "active" });
 		expect(stop).toHaveBeenCalledWith(sessionId);
 		expect(start).toHaveBeenCalledWith(
 			expect.objectContaining({
@@ -2113,40 +2110,6 @@ describe("first-send connection updates", () => {
 			expect(response).toMatchObject({ result: { finishReason: "completed" } });
 		});
 
-		it("does not start a rebuild when stopped while loading recovery state", async () => {
-			const {
-				ctx,
-				send,
-				sessionId,
-				start,
-				readSessionCompactionState,
-				updateSessionConnection,
-			} = createContext();
-			let finishRead!: () => void;
-			readSessionCompactionState.mockImplementationOnce(
-				() =>
-					new Promise<undefined>((resolve) => {
-						finishRead = () => resolve(undefined);
-					}),
-			);
-			send.mockRejectedValueOnce(missing(sessionId));
-			updateSessionConnection.mockRejectedValueOnce(missing(sessionId));
-			const pending = handleChatSessionCommand(ctx, {
-				action: "send",
-				sessionId,
-				prompt: "hello",
-			});
-			await vi.waitFor(() =>
-				expect(readSessionCompactionState).toHaveBeenCalledOnce(),
-			);
-			await handleChatSessionCommand(ctx, { action: "stop", sessionId });
-			finishRead();
-			expect(await pending).toMatchObject({
-				result: { finishReason: "error" },
-			});
-			expect(start).not.toHaveBeenCalled();
-		});
-
 		it("undoes a rebuild stopped while startup was in flight", async () => {
 			const { ctx, send, sessionId, start, stop, updateSessionConnection } =
 				createContext();
@@ -2659,7 +2622,7 @@ describe("/compact", () => {
 		const sessionId = "compact-session";
 		const wsSend = vi.fn();
 		const send = vi.fn();
-		const updateSessionCompactionState = vi.fn(async () => ({
+		const applySessionCompaction = vi.fn(async () => ({
 			updated: true,
 		}));
 		const ctx = {
@@ -2687,7 +2650,7 @@ describe("/compact", () => {
 					send,
 					get: vi.fn(async () => ({ status: "idle" })),
 					readMessages: vi.fn(async () => options.messages ?? []),
-					updateSessionCompactionState,
+					applySessionCompaction,
 					stop: vi.fn(async () => undefined),
 					pendingPrompts: { list: vi.fn(async () => []) },
 				},
@@ -2709,7 +2672,7 @@ describe("/compact", () => {
 			send,
 			sessionId,
 			readCommandOutput,
-			updateSessionCompactionState,
+			applySessionCompaction,
 		};
 	}
 
@@ -2717,25 +2680,20 @@ describe("/compact", () => {
 		const summary = { role: "user", content: "Context summary" };
 		const compact = vi.fn(async () => ({ messages: [summary] }));
 		createContextCompactionPrepareTurnMock.mockReturnValueOnce(compact);
-		const {
-			ctx,
-			send,
-			sessionId,
-			readCommandOutput,
-			updateSessionCompactionState,
-		} = createCompactContext({
-			config: {
-				provider: "compact-test-provider",
-				model: "test-model",
-				apiKey: "test-key",
-				baseUrl: "https://proxy.example/v1",
-				headers: { "X-Team": "desktop" },
-			},
-			messages: [
-				{ role: "user", content: "first prompt" },
-				{ role: "assistant", content: "first response" },
-			],
-		});
+		const { ctx, send, sessionId, readCommandOutput, applySessionCompaction } =
+			createCompactContext({
+				config: {
+					provider: "compact-test-provider",
+					model: "test-model",
+					apiKey: "test-key",
+					baseUrl: "https://proxy.example/v1",
+					headers: { "X-Team": "desktop" },
+				},
+				messages: [
+					{ role: "user", content: "first prompt" },
+					{ role: "assistant", content: "first response" },
+				],
+			});
 
 		await handleChatSessionCommand(ctx, {
 			action: "send",
@@ -2754,13 +2712,10 @@ describe("/compact", () => {
 			}),
 			{ mode: "manual" },
 		);
-		expect(updateSessionCompactionState).toHaveBeenCalledWith(
-			sessionId,
-			expect.objectContaining({
-				source_message_count: 2,
-				messages: [summary],
-			}),
-		);
+		// Compacts the active context and applies the result to the session.
+		expect(applySessionCompaction).toHaveBeenCalledWith(sessionId, {
+			messages: [summary],
+		});
 		expect(send).not.toHaveBeenCalled();
 		expect(readCommandOutput()).toMatchObject({
 			text: "Compacted context from 2 to 1 messages.",
@@ -2788,7 +2743,7 @@ describe("/compact", () => {
 			});
 		});
 		createContextCompactionPrepareTurnMock.mockReturnValueOnce(compact);
-		const { ctx, sessionId, readCommandOutput, updateSessionCompactionState } =
+		const { ctx, sessionId, readCommandOutput, applySessionCompaction } =
 			createCompactContext({
 				messages: [{ role: "user", content: "original history" }],
 			});
@@ -2808,7 +2763,7 @@ describe("/compact", () => {
 		await handleChatSessionCommand(ctx, { action, sessionId });
 		await pending;
 		expect(signal.aborted).toBe(true);
-		expect(updateSessionCompactionState).not.toHaveBeenCalled();
+		expect(applySessionCompaction).not.toHaveBeenCalled();
 		expect(readCommandOutput()).toMatchObject({
 			text: "Compaction cancelled.",
 		});
@@ -2821,7 +2776,7 @@ describe("/compact", () => {
 			sessionId,
 			prompt: "/compact",
 		});
-		expect(updateSessionCompactionState).toHaveBeenCalledOnce();
+		expect(applySessionCompaction).toHaveBeenCalledOnce();
 	});
 
 	it("refuses to compact while a turn is running without reaching the model", async () => {

@@ -14,7 +14,6 @@ import type {
 import type { HookEventPayload } from "../../hooks";
 import type { CheckpointEntry } from "../../hooks/checkpoint-hooks";
 import type { ProviderSettings } from "../../services/llms/provider-settings";
-import type { SessionCompactionState } from "../../session/models/session-compaction";
 import type { SessionManifest } from "../../session/models/session-manifest";
 import type { SessionSource } from "../../types/common";
 import type {
@@ -164,8 +163,13 @@ export interface StartSessionInput {
 	prompt?: string;
 	interactive?: boolean;
 	sessionMetadata?: Record<string, unknown>;
+	/**
+	 * Messages to seed the session with. Resuming an existing session passes
+	 * its active context (`readSessionMessages(id, { view: "active" })`), not
+	 * its history: the transcript file already holds the history, and the
+	 * seeded messages become the context after its last compaction.
+	 */
 	initialMessages?: LlmsProviders.MessageWithMetadata[];
-	initialCompactionState?: SessionCompactionState;
 	userImages?: string[];
 	userFiles?: string[];
 	/**
@@ -392,6 +396,17 @@ export interface RestoreSessionResult {
 	checkpoint: CheckpointEntry;
 }
 
+export interface ReadSessionMessagesOptions {
+	/** `history` (default) or `active`; see `RuntimeHost.readSessionMessages`. */
+	view?: "history" | "active";
+}
+
+export interface SessionCompactionInput {
+	/** The compacted context that replaces the session's active context. */
+	messages: LlmsProviders.MessageWithMetadata[];
+	systemPrompt?: string;
+}
+
 export interface ListSessionsOptions {
 	/** Only root sessions: excludes subagent and team-task child rows. */
 	rootOnly?: boolean;
@@ -424,27 +439,39 @@ export interface RuntimeHost {
 			title?: string | null;
 		},
 	): Promise<{ updated: boolean }>;
-	updateSessionCompactionState(
+	/**
+	 * Replace a session's active context with a compaction of it (manual
+	 * `/compact`). The transcript keeps the replaced context as history.
+	 * Returns `updated: false` while a turn is running.
+	 */
+	applySessionCompaction(
 		sessionId: string,
-		state: SessionCompactionState,
+		input: SessionCompactionInput,
 	): Promise<{ updated: boolean }>;
-	readSessionCompactionState(
-		sessionId: string,
-	): Promise<SessionCompactionState | undefined>;
+	/**
+	 * Read a session's persisted transcript: its `history` (default, every
+	 * message as produced, for display, export and search) or its `active`
+	 * context (what a resumed session continues from).
+	 */
 	readSessionMessages(
 		sessionId: string,
+		options?: ReadSessionMessagesOptions,
 	): Promise<LlmsProviders.MessageWithMetadata[]>;
 	/**
-	 * Like {@link readSessionMessages}, but prefers the resident session's
+	 * The session's active context, preferring the resident session's
 	 * in-memory conversation over the persisted transcript. Disk persistence
 	 * happens at assistant-message/turn boundaries (and abort() does not
 	 * flush), so this is the accurate read for callers that need the
 	 * conversation of an in-flight or just-aborted turn — e.g. rebuilding a
-	 * session for a mode switch. Optional: hosts without live-session access
-	 * (e.g. hub clients) fall back to the persisted transcript.
+	 * session for a mode switch. With `{ view: "history" }` it returns the
+	 * whole history instead, including messages of the resident conversation
+	 * not persisted yet (for mapping visible messages to their position).
+	 * Optional: hosts without live-session access (e.g. hub clients) fall back
+	 * to the persisted transcript.
 	 */
 	readLiveSessionMessages?(
 		sessionId: string,
+		options?: ReadSessionMessagesOptions,
 	): Promise<LlmsProviders.MessageWithMetadata[]>;
 	dispatchHookEvent(payload: HookEventPayload): Promise<void>;
 	subscribe(

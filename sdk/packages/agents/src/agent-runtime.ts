@@ -343,6 +343,24 @@ class ControlledStopError extends Error {
 	}
 }
 
+/** Uncloned message list behind each snapshot's lazy `messages` getter. */
+const snapshotMessageSources = new WeakMap<object, readonly AgentMessage[]>();
+
+/**
+ * The snapshot's transcript without the defensive copy `snapshot.messages`
+ * makes on first read. The list and its messages are shared with the
+ * runtime and with every other reader, so callers must treat them as
+ * deeply read-only. For in-process consumers that read the transcript on
+ * every event (the Core session orchestrator); everyone else should use
+ * `snapshot.messages`. Falls back to `snapshot.messages` for snapshots this
+ * runtime did not create or whose `messages` was replaced.
+ */
+export function readSnapshotMessagesShared(
+	snapshot: AgentRuntimeStateSnapshot,
+): readonly AgentMessage[] {
+	return snapshotMessageSources.get(snapshot) ?? snapshot.messages;
+}
+
 export class AgentRuntimeAbortError extends Error {
 	readonly reason?: unknown;
 
@@ -437,13 +455,53 @@ function formatHookContextBlock(
 }
 
 function cloneMessages(messages: readonly AgentMessage[]): AgentMessage[] {
-	return messages.map((message) => ({
+	return messages.map(cloneMessage);
+}
+
+function cloneMessage(message: AgentMessage): AgentMessage {
+	return {
 		...message,
 		content: message.content.map((part: AgentMessagePart) => ({ ...part })),
 		metadata: message.metadata ? { ...message.metadata } : undefined,
 		modelInfo: message.modelInfo ? { ...message.modelInfo } : undefined,
 		metrics: message.metrics ? { ...message.metrics } : undefined,
-	}));
+	};
+}
+
+/**
+ * Freeze a message one level deep: the message, its content array, each part,
+ * and its metadata, model info and metrics. Transcript messages are never
+ * changed once added, so freezing them lets model requests, hooks and
+ * `prepareTurn` share them instead of receiving a copy of the whole
+ * transcript on every turn, and turns an accidental in-place edit into an
+ * immediate `TypeError` instead of silent history corruption. Values nested
+ * deeper (tool inputs and outputs) are not frozen.
+ */
+function freezeMessage(message: AgentMessage): AgentMessage {
+	if (Object.isFrozen(message)) {
+		return message;
+	}
+	for (const part of message.content) {
+		Object.freeze(part);
+	}
+	Object.freeze(message.content);
+	if (message.metadata) Object.freeze(message.metadata);
+	if (message.modelInfo) Object.freeze(message.modelInfo);
+	if (message.metrics) Object.freeze(message.metrics);
+	return Object.freeze(message);
+}
+
+/**
+ * Messages a request can use as-is: frozen messages are shared, anything
+ * else (a hook's own objects) is copied once and frozen, so the caller keeps
+ * ownership of what it passed in.
+ */
+function shareOrCopyMessages(
+	messages: readonly AgentMessage[],
+): AgentMessage[] {
+	return messages.map((message) =>
+		Object.isFrozen(message) ? message : freezeMessage(cloneMessage(message)),
+	);
 }
 
 function usageDelta(
@@ -563,6 +621,14 @@ export class AgentRuntime {
 	 * providers that require them first in the following turn.
 	 */
 	private pendingHookContexts: string[] = [];
+	/** See {@link AgentRuntime.currentMessageList}. */
+	private messageListView:
+		| {
+				source: AgentMessage[];
+				length: number;
+				items: readonly AgentMessage[];
+		  }
+		| undefined;
 	private readonly state = {
 		agentId: "",
 		agentRole: undefined as string | undefined,
@@ -702,7 +768,7 @@ export class AgentRuntime {
 	}
 
 	snapshot(): AgentRuntimeStateSnapshot {
-		return {
+		const snapshot = {
 			agentId: this.state.agentId,
 			agentRole: this.state.agentRole,
 			parentAgentId: this.state.parentAgentId,
@@ -710,12 +776,52 @@ export class AgentRuntime {
 			runId: this.state.runId,
 			status: this.state.status,
 			iteration: this.state.iteration,
-			messages: cloneMessages(this.state.messages),
+			messages: [] as readonly AgentMessage[],
 			pendingToolCalls: [...this.state.pendingToolCalls],
 			usage: cloneUsage(this.state.usage),
 			lastError: this.state.lastError,
 			lastErrorClass: this.state.lastErrorClass,
 		};
+		// Snapshots ride on every event, including per-token stream deltas, and
+		// most listeners never read the transcript. Capture the current message
+		// list (shared while it is unchanged) and clone it only on first read,
+		// so the transcript is not copied once per streamed token.
+		const source = this.currentMessageList();
+		let cloned: AgentMessage[] | undefined;
+		Object.defineProperty(snapshot, "messages", {
+			enumerable: true,
+			configurable: true,
+			get: () => {
+				cloned ??= cloneMessages(source);
+				return cloned;
+			},
+			set: (value: AgentMessage[]) => {
+				cloned = value;
+				snapshotMessageSources.delete(snapshot);
+			},
+		});
+		snapshotMessageSources.set(snapshot, source);
+		return snapshot;
+	}
+
+	/**
+	 * Point-in-time copy of the message list, reused until the list changes.
+	 * Messages are never mutated after they enter `state.messages`; the list
+	 * changes only by push, splice-insert or reassignment, so array identity
+	 * plus length identifies a version.
+	 */
+	private currentMessageList(): readonly AgentMessage[] {
+		const source = this.state.messages;
+		const cached = this.messageListView;
+		if (cached && cached.source === source && cached.length === source.length) {
+			return cached.items;
+		}
+		// Freeze whatever entered the transcript since the last view, so the
+		// shared list can be handed to requests, hooks and readers as-is.
+		for (const message of source) freezeMessage(message);
+		const items = source.slice();
+		this.messageListView = { source, length: source.length, items };
+		return items;
 	}
 
 	private async ensureInitialized(): Promise<void> {
@@ -1684,7 +1790,9 @@ export class AgentRuntime {
 		});
 		let request: AgentModelRequest = {
 			systemPrompt: this.config.systemPrompt,
-			messages: cloneMessages(this.state.messages),
+			// Shared, frozen transcript messages: hooks and `prepareTurn` return
+			// new messages instead of editing these in place.
+			messages: [...this.currentMessageList()],
 			tools: [...this.tools.values()].map<AgentToolDefinition>((tool) => ({
 				name: tool.name,
 				description: tool.description,
@@ -1705,7 +1813,10 @@ export class AgentRuntime {
 		if (pendingUserMessage) {
 			request = {
 				...request,
-				messages: [...request.messages, ...cloneMessages([pendingUserMessage])],
+				messages: [
+					...request.messages,
+					...shareOrCopyMessages([pendingUserMessage]),
+				],
 			};
 		}
 
@@ -1720,7 +1831,10 @@ export class AgentRuntime {
 			this.throwIfAborted();
 			this.applyStopControl(result);
 			if (result?.messages) {
-				request = { ...request, messages: cloneMessages(result.messages) };
+				request = {
+					...request,
+					messages: shareOrCopyMessages(result.messages),
+				};
 			}
 			if (result?.tools) {
 				request = { ...request, tools: [...result.tools] };
@@ -2317,8 +2431,14 @@ export class AgentRuntime {
 
 		let next = request;
 		if (result.messages) {
-			const preparedMessages = cloneMessages(result.messages);
-			next = { ...next, messages: cloneMessages(preparedMessages) };
+			const messages = shareOrCopyMessages(result.messages);
+			next = { ...next, messages };
+			if (result.replaceTranscript) {
+				// Compaction: the compacted messages become the transcript, so
+				// the replaced history is no longer held in memory. Later
+				// messages of this run append to it.
+				this.state.messages = [...messages];
+			}
 		}
 		if (result.systemPrompt !== undefined) {
 			next = { ...next, systemPrompt: result.systemPrompt };
@@ -2714,9 +2834,11 @@ export class AgentRuntime {
 	}
 
 	private findLastAssistantMessage(): AgentMessage | undefined {
-		return [...this.state.messages]
-			.reverse()
-			.find((message) => message.role === "assistant");
+		const messages = this.state.messages;
+		for (let index = messages.length - 1; index >= 0; index--) {
+			if (messages[index]?.role === "assistant") return messages[index];
+		}
+		return undefined;
 	}
 
 	private throwIfAborted(): void {

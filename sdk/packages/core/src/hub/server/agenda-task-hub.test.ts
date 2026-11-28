@@ -154,8 +154,7 @@ describe("Hub agenda task vertical slice", () => {
 				listSessions: vi.fn(async () => [...sessions.values()]),
 				deleteSession: vi.fn(async () => false),
 				updateSession: vi.fn(async () => ({ updated: false })),
-				updateSessionCompactionState: vi.fn(async () => ({ updated: false })),
-				readSessionCompactionState: vi.fn(async () => undefined),
+				applySessionCompaction: vi.fn(async () => ({ updated: false })),
 				readSessionMessages: vi.fn(async () => []),
 				dispatchHookEvent: vi.fn(async () => {}),
 				restoreSession: vi.fn(),
@@ -502,10 +501,9 @@ describe("Hub agenda task vertical slice", () => {
 				listSessions: vi.fn(async () => []),
 				deleteSession: vi.fn(async () => false),
 				updateSession: vi.fn(async () => ({ updated: false })),
-				updateSessionCompactionState: vi.fn(async () => ({
+				applySessionCompaction: vi.fn(async () => ({
 					updated: false,
 				})),
-				readSessionCompactionState: vi.fn(async () => undefined),
 				readSessionMessages: vi.fn(async () => []),
 				dispatchHookEvent: vi.fn(async () => {}),
 				restoreSession: vi.fn(),

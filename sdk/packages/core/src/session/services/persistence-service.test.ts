@@ -1,6 +1,7 @@
 import {
 	existsSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	renameSync,
 	rmSync,
@@ -8,11 +9,11 @@ import {
 } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { parseMessagesFile } from "@cline/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SqliteSessionStore } from "../../services/storage/sqlite-session-store";
 import { SessionSource } from "../../types/common";
-import { createSessionCompactionState } from "../models/session-compaction";
 import { FileSessionService } from "../services/file-session-service";
 import { CoreSessionService } from "../services/session-service";
 
@@ -25,6 +26,18 @@ const sqliteAvailable = (() => {
 		return false;
 	}
 })();
+
+/** Read a session transcript (JSONL or legacy JSON) in the legacy document shape. */
+function readTranscript(path: string): Record<string, any> {
+	const parsed = parseMessagesFile(readFileSync(path, "utf8"));
+	return {
+		...parsed?.header,
+		messages: parsed?.messages ?? [],
+		...(parsed?.systemPrompt !== undefined
+			? { system_prompt: parsed.systemPrompt }
+			: {}),
+	};
+}
 
 describe("UnifiedSessionPersistenceService", () => {
 	const tempDirs: string[] = [];
@@ -58,6 +71,42 @@ describe("UnifiedSessionPersistenceService", () => {
 		for (const dir of tempDirs.splice(0)) {
 			rmSync(dir, { recursive: true, force: true });
 		}
+	});
+
+	it("coalesces overlapping message writes and keeps the newest transcript", async () => {
+		const sessionsDir = mkdtempSync(join(tmpdir(), "coalesced-messages-"));
+		tempDirs.push(sessionsDir);
+		const service = new FileSessionService(sessionsDir);
+		const sessionId = "coalesced-writes";
+		const artifacts = await createRootSession(service, sessionId, "hello");
+
+		const writes = [1, 2, 3, 4].map((count) =>
+			service.persistSessionMessages(
+				sessionId,
+				Array.from({ length: count }, (_, index) => ({
+					role: "user" as const,
+					content: `message ${index + 1}`,
+				})),
+			),
+		);
+		await Promise.all(writes);
+
+		expect(artifacts.messagesPath.endsWith(".messages.jsonl")).toBe(true);
+		const contents = readFileSync(artifacts.messagesPath, "utf8");
+		expect(readTranscript(artifacts.messagesPath).messages).toHaveLength(4);
+		// One header line plus one line per message.
+		expect(contents.trimEnd().split("\n")).toHaveLength(5);
+
+		await service.persistSessionMessages(sessionId, [
+			{ role: "user", content: "after the burst" },
+		]);
+		expect(
+			(
+				readTranscript(artifacts.messagesPath) as {
+					messages?: unknown[];
+				}
+			).messages,
+		).toHaveLength(1);
 	});
 
 	it("does not allocate a session while rejecting messages for an unknown id", async () => {
@@ -114,9 +163,9 @@ describe("UnifiedSessionPersistenceService", () => {
 				{ role: "user", content: "hello again" },
 			]);
 
-			const payload = JSON.parse(
-				readFileSync(artifacts.messagesPath, "utf8"),
-			) as { messages?: unknown[] };
+			const payload = readTranscript(artifacts.messagesPath) as {
+				messages?: unknown[];
+			};
 			expect(payload.messages).toHaveLength(1);
 			const rows = await service.listSessions();
 			expect(rows.map((row) => row.sessionId)).toContain(sessionId);
@@ -172,7 +221,7 @@ describe("UnifiedSessionPersistenceService", () => {
 		},
 	);
 
-	it("persists compaction state as a separate session artifact", async () => {
+	it("records a compaction in the transcript instead of a separate artifact", async () => {
 		const sessionsDir = mkdtempSync(join(tmpdir(), "compaction-artifact-"));
 		tempDirs.push(sessionsDir);
 		const service = new FileSessionService(sessionsDir);
@@ -193,137 +242,35 @@ describe("UnifiedSessionPersistenceService", () => {
 		});
 		const sourceMessages = [
 			{ id: "u1", role: "user" as const, content: "full transcript" },
+			{ id: "a1", role: "assistant" as const, content: "answer" },
 		];
 		const compactedMessages = [
 			{ id: "summary", role: "user" as const, content: "summary" },
 		];
-		const state = createSessionCompactionState({
-			sourceMessages,
-			compactedMessages,
-			conversationId: "conv-1",
-			updatedAt: "2026-01-01T00:00:01.000Z",
+		await service.persistSessionMessages(sessionId, sourceMessages.slice(0, 1));
+		await service.persistSessionCompaction(sessionId, {
+			messages: sourceMessages,
+			compacted: compactedMessages,
+			reason: "manual",
 		});
+		await service.persistSessionMessages(sessionId, [
+			...compactedMessages,
+			{ id: "u2", role: "user", content: "next" },
+		]);
+
+		expect(readdirSync(dirname(artifacts.messagesPath)).sort()).toEqual([
+			`${sessionId}.json`,
+			`${sessionId}.messages.jsonl`,
+		]);
+		const contents = readFileSync(artifacts.messagesPath, "utf8");
 		expect(
-			JSON.parse(readFileSync(artifacts.manifestPath, "utf8")),
-		).not.toHaveProperty("compaction_path");
-		expect(existsSync(artifacts.compactionPath ?? "")).toBe(false);
-
-		await service.persistSessionMessages(sessionId, sourceMessages);
-		await service.persistSessionCompactionState(sessionId, state);
-
+			parseMessagesFile<{ id: string }>(contents)?.messages.map((m) => m.id),
+		).toEqual(["u1", "a1", "u2"]);
 		expect(
-			JSON.parse(readFileSync(artifacts.manifestPath, "utf8")),
-		).toHaveProperty("compaction_path", artifacts.compactionPath);
-		const messagesPayload = JSON.parse(
-			readFileSync(artifacts.messagesPath, "utf8"),
-		) as { messages?: unknown[] };
-		const compactionPayload = JSON.parse(
-			readFileSync(artifacts.compactionPath ?? "", "utf8"),
-		) as { messages?: unknown[]; source_message_count?: number };
-		expect(messagesPayload.messages).toHaveLength(1);
-		expect(compactionPayload).toMatchObject({
-			source_message_count: 1,
-			messages: compactedMessages,
-		});
-		await expect(
-			service.readSessionCompactionState(sessionId),
-		).resolves.toMatchObject({
-			source_message_count: 1,
-			messages: compactedMessages,
-		});
-	});
-
-	it("deletes persisted compaction state without mutating canonical messages", async () => {
-		const sessionsDir = mkdtempSync(join(tmpdir(), "compaction-delete-"));
-		tempDirs.push(sessionsDir);
-		const service = new FileSessionService(sessionsDir);
-		const sessionId = "session-delete-compaction";
-		const artifacts = await service.createRootSessionWithArtifacts({
-			sessionId,
-			source: SessionSource.CLI,
-			pid: process.pid,
-			interactive: true,
-			provider: "anthropic",
-			model: "claude-sonnet",
-			cwd: "/tmp/project",
-			workspaceRoot: "/tmp/project",
-			enableTools: true,
-			enableSpawn: true,
-			enableTeams: false,
-			startedAt: "2026-01-01T00:00:00.000Z",
-		});
-		const sourceMessages = [
-			{ id: "u1", role: "user" as const, content: "full transcript" },
-		];
-		const state = createSessionCompactionState({
-			sourceMessages,
-			compactedMessages: [
-				{ id: "summary", role: "user" as const, content: "summary" },
-			],
-			updatedAt: "2026-01-01T00:00:01.000Z",
-		});
-
-		await service.persistSessionMessages(sessionId, sourceMessages);
-		await service.persistSessionCompactionState(sessionId, state);
-		expect(existsSync(artifacts.compactionPath ?? "")).toBe(true);
-		await service.deleteSessionCompactionState(sessionId);
-
-		expect(existsSync(artifacts.messagesPath)).toBe(true);
-		expect(existsSync(artifacts.compactionPath ?? "")).toBe(false);
-		expect(
-			JSON.parse(readFileSync(artifacts.manifestPath, "utf8")),
-		).not.toHaveProperty("compaction_path");
-		await expect(
-			service.readSessionCompactionState(sessionId),
-		).resolves.toBeUndefined();
-	});
-
-	it("adds compaction path to old manifests only when sidecar is written", async () => {
-		const sessionsDir = mkdtempSync(join(tmpdir(), "compaction-old-manifest-"));
-		tempDirs.push(sessionsDir);
-		const service = new FileSessionService(sessionsDir);
-		const sessionId = "session-old-manifest";
-		const artifacts = await service.createRootSessionWithArtifacts({
-			sessionId,
-			source: SessionSource.CLI,
-			pid: process.pid,
-			interactive: true,
-			provider: "anthropic",
-			model: "claude-sonnet",
-			cwd: "/tmp/project",
-			workspaceRoot: "/tmp/project",
-			enableTools: true,
-			enableSpawn: true,
-			enableTeams: false,
-			startedAt: "2026-01-01T00:00:00.000Z",
-		});
-		const manifest = JSON.parse(
-			readFileSync(artifacts.manifestPath, "utf8"),
-		) as {
-			compaction_path?: string;
-		};
-		delete manifest.compaction_path;
-		writeFileSync(
-			artifacts.manifestPath,
-			`${JSON.stringify(manifest, null, 2)}\n`,
-			"utf8",
-		);
-		const state = createSessionCompactionState({
-			sourceMessages: [
-				{ id: "u1", role: "user" as const, content: "full transcript" },
-			],
-			compactedMessages: [
-				{ id: "summary", role: "user" as const, content: "summary" },
-			],
-			updatedAt: "2026-01-01T00:00:01.000Z",
-		});
-
-		await service.persistSessionCompactionState(sessionId, state);
-
-		expect(existsSync(artifacts.compactionPath ?? "")).toBe(true);
-		expect(
-			JSON.parse(readFileSync(artifacts.manifestPath, "utf8")),
-		).toHaveProperty("compaction_path", artifacts.compactionPath);
+			parseMessagesFile<{ id: string }>(contents, {
+				view: "active",
+			})?.messages.map((m) => m.id),
+		).toEqual(["summary", "u2"]);
 	});
 
 	sqliteIt(
@@ -485,7 +432,7 @@ describe("UnifiedSessionPersistenceService", () => {
 			);
 			expect(row?.messagesPath).toBeTruthy();
 			const path = row?.messagesPath as string;
-			const payload = JSON.parse(readFileSync(path, "utf8")) as {
+			const payload = readTranscript(path) as {
 				agent?: string;
 				sessionId?: string;
 				taskType?: string;
@@ -608,9 +555,7 @@ describe("UnifiedSessionPersistenceService", () => {
 		expect(row?.pid).toBe(process.pid);
 		expect(row?.status).toBe("completed");
 		expect(row?.messagesPath).toBeTruthy();
-		const payload = JSON.parse(
-			readFileSync(row?.messagesPath as string, "utf8"),
-		) as {
+		const payload = readTranscript(row?.messagesPath as string) as {
 			messages: Array<Record<string, unknown>>;
 		};
 		const assistant = payload.messages[1] as Record<string, unknown>;
@@ -742,8 +687,8 @@ describe("UnifiedSessionPersistenceService", () => {
 			expect(uploadMessagesFile).toHaveBeenCalledWith(
 				expect.objectContaining({
 					sessionId,
-					path: expect.stringContaining(`${sessionId}.messages.json`),
-					contents: expect.stringContaining('"role": "user"'),
+					path: expect.stringContaining(`${sessionId}.messages.jsonl`),
+					contents: expect.stringContaining('"role":"user"'),
 					row: expect.objectContaining({
 						sessionId,
 						metadata: expect.objectContaining({
@@ -1054,55 +999,4 @@ describe("UnifiedSessionPersistenceService", () => {
 		expect(remaining.sessions[sessionId]).toBeUndefined();
 		expect(remaining.sessions[childSessionId]).toBeUndefined();
 	});
-
-	sqliteIt(
-		"deletes a session when compaction sidecar cleanup fails",
-		async () => {
-			const dbDir = mkdtempSync(join(tmpdir(), "delete-sidecar-fail-db-"));
-			const sessionsDir = mkdtempSync(
-				join(tmpdir(), "delete-sidecar-fail-sessions-"),
-			);
-			tempDirs.push(dbDir, sessionsDir);
-
-			const store = new SqliteSessionStore({ sessionsDir: dbDir });
-			stores.push(store);
-			const service = new CoreSessionService(store, {
-				sessionArtifactsDir: sessionsDir,
-			});
-			const sessionId = "sidecar-delete-fail-session";
-			await service.createRootSessionWithArtifacts({
-				sessionId,
-				source: SessionSource.CLI,
-				pid: process.pid,
-				interactive: false,
-				provider: "anthropic",
-				model: "claude-sonnet-4-6",
-				cwd: "/tmp/project",
-				workspaceRoot: "/tmp/project",
-				enableTools: true,
-				enableSpawn: false,
-				enableTeams: false,
-				prompt: "delete me",
-				startedAt: "2026-04-10T19:00:00.000Z",
-			});
-			const manifestStore = (
-				service as unknown as {
-					manifestStore: {
-						deleteSessionCompactionState: (sessionId: string) => Promise<void>;
-					};
-				}
-			).manifestStore;
-			const deleteSidecar = vi
-				.spyOn(manifestStore, "deleteSessionCompactionState")
-				.mockRejectedValue(new Error("sidecar busy"));
-
-			const result = await service.deleteSession(sessionId);
-
-			expect(result).toEqual({ deleted: true });
-			await expect(service.listSessions(10)).resolves.not.toEqual(
-				expect.arrayContaining([expect.objectContaining({ sessionId })]),
-			);
-			expect(deleteSidecar).toHaveBeenCalledWith(sessionId);
-		},
-	);
 });

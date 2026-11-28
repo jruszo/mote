@@ -54,4 +54,5 @@ export {
 	AgentRuntimeAbortError,
 	createAgent,
 	createAgentRuntime,
+	readSnapshotMessagesShared,
 } from "./agent-runtime";

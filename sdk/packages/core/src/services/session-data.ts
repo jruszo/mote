@@ -2,7 +2,12 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type * as LlmsProviders from "@cline/llms";
 import type { AgentConfig, AgentEvent, AgentResult } from "@cline/shared";
-import { normalizeUserInput, stripModeNotices } from "@cline/shared";
+import {
+	type MessagesFileHeader,
+	normalizeUserInput,
+	serializeMessagesFileHeader,
+	stripModeNotices,
+} from "@cline/shared";
 import { nanoid } from "nanoid";
 import { readSessionHistoryOriginMetadata } from "../session/history-origin";
 import {
@@ -111,12 +116,18 @@ function normalizeStoredMessageModelMetadata(
 	return next;
 }
 
+export function normalizeStoredMessageForPersistence(
+	message: LlmsProviders.MessageWithMetadata,
+): StoredMessageWithMetadata {
+	return normalizeStoredMessageModelMetadata(
+		message as StoredMessageWithMetadata,
+	);
+}
+
 export function normalizeStoredMessagesForPersistence(
 	messages: LlmsProviders.MessageWithMetadata[],
 ): StoredMessageWithMetadata[] {
-	return messages.map((message) =>
-		normalizeStoredMessageModelMetadata(message as StoredMessageWithMetadata),
-	);
+	return messages.map(normalizeStoredMessageForPersistence);
 }
 
 export function withLatestAssistantTurnMetadata(
@@ -331,30 +342,14 @@ export function resolveMessagesFileContext(
 	};
 }
 
-export function buildMessagesFilePayload(input: {
-	updatedAt: string;
-	context: MessagesFileContext;
-	messages: LlmsProviders.MessageWithMetadata[];
-	systemPrompt?: string;
-}): {
-	version: 1;
-	updated_at: string;
-	agent: "lead" | "subagent" | "teammate";
-	sessionId: string;
-	taskType?: string;
-	origin: MessagesFileContext["origin"];
-	messages: StoredMessageWithMetadata[];
-	system_prompt?: string;
-} {
+export function messagesFileHeaderFromContext(
+	context: MessagesFileContext,
+): Omit<MessagesFileHeader, "type" | "version"> {
 	return {
-		version: 1,
-		updated_at: input.updatedAt,
-		agent: input.context.agent,
-		sessionId: input.context.sessionId,
-		...(input.context.taskType ? { taskType: input.context.taskType } : {}),
-		origin: input.context.origin,
-		messages: normalizeStoredMessagesForPersistence(input.messages),
-		...(input.systemPrompt ? { system_prompt: input.systemPrompt } : {}),
+		agent: context.agent,
+		sessionId: context.sessionId,
+		...(context.taskType ? { taskType: context.taskType } : {}),
+		origin: context.origin,
 	};
 }
 
@@ -366,15 +361,10 @@ export function writeEmptyMessagesFile(
 	mkdirSync(dirname(path), { recursive: true });
 	writeFileSync(
 		path,
-		`${JSON.stringify(
-			buildMessagesFilePayload({
-				updatedAt: startedAt,
-				context,
-				messages: [],
-			}),
-			null,
-			2,
-		)}\n`,
+		serializeMessagesFileHeader({
+			created_at: startedAt,
+			...messagesFileHeaderFromContext(context),
+		}),
 		"utf8",
 	);
 }

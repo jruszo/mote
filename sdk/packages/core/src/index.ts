@@ -514,6 +514,7 @@ export type {
 	PendingPromptsRuntimeService,
 	PendingPromptsServiceApi,
 	PendingPromptsUpdateInput,
+	ReadSessionMessagesOptions,
 	RestoreSessionInput,
 	RestoreSessionResult,
 	RuntimeHost,
@@ -522,6 +523,7 @@ export type {
 	RuntimeHostSubscribeOptions,
 	SendSessionInput,
 	SessionAccumulatedUsage,
+	SessionCompactionInput,
 	SessionUsageSummary,
 	StartSessionConfig,
 	StartSessionInput,
@@ -997,10 +999,7 @@ export {
 export { createUxVerificationReportTool } from "./artifacts/ux-verification";
 export type { ConnectorsRequest } from "./extensions/composio/composio-meta-tools";
 export { resolveComposioConnectionStatePath } from "./extensions/composio/composio-tools-extension";
-export {
-	createCompactionStateAwarePrepareTurn,
-	createContextCompactionPrepareTurn,
-} from "./extensions/context/compaction";
+export { createContextCompactionPrepareTurn } from "./extensions/context/compaction";
 export { summarizeConversation } from "./extensions/context/summarize-conversation";
 export {
 	CLINE_PLUGIN_RUNTIME_DIR_ENV,
@@ -1158,12 +1157,6 @@ export {
 	TelemetryService,
 	type TelemetryServiceOptions,
 } from "./services/telemetry/TelemetryService";
-export {
-	createSessionCompactionState,
-	parseSessionCompactionState,
-	projectSessionCompactionState,
-	type SessionCompactionState,
-} from "./session/models/session-compaction";
 // Compatibility barrel (legacy imports).
 export type { RuntimeEnvironment } from "./types";
 export type { SessionStatus } from "./types/common";

@@ -1,6 +1,7 @@
-import { existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { createReadStream, existsSync } from "node:fs";
+import { createInterface } from "node:readline";
 import type * as LlmsProviders from "@cline/llms";
+import { MessagesFileReader, type MessagesFileView } from "@cline/shared";
 import type { HookEventPayload } from "../../hooks";
 import type { CoreSessionEvent } from "../../types/events";
 import type {
@@ -50,28 +51,83 @@ export class RuntimeHostEventBus {
 // stripping here would launder that history off disk (and out of the model's
 // context) a little more on every restart. Display surfaces are responsible
 // for their own formatting via formatDisplayUserInput.
+//
+// The file is streamed line by line and only the requested view is kept:
+// `history` (the default) is every message as produced, for display, export
+// and search; `active` is the context after the last compaction, which is
+// what a resumed session is seeded with.
 export async function readPersistedMessagesFile(
 	messagesPath?: string | null,
+	options?: { view?: MessagesFileView },
 ): Promise<LlmsProviders.MessageWithMetadata[]> {
+	return (await readPersistedTranscript(messagesPath, options)).messages;
+}
+
+/**
+ * Both views of a transcript from one streamed read: its history and its
+ * active context.
+ */
+export async function readPersistedTranscriptViews(
+	messagesPath?: string | null,
+): Promise<{
+	history: LlmsProviders.MessageWithMetadata[];
+	active: LlmsProviders.MessageWithMetadata[];
+}> {
 	const path = messagesPath?.trim();
-	if (!path || !existsSync(path)) return [];
+	if (!path || !existsSync(path)) return { history: [], active: [] };
+	const history = new MessagesFileReader<LlmsProviders.MessageWithMetadata>(
+		"history",
+	);
+	const active = new MessagesFileReader<LlmsProviders.MessageWithMetadata>(
+		"active",
+	);
 	try {
-		const raw = (await readFile(path, "utf8")).trim();
-		if (!raw) return [];
-		const parsed = JSON.parse(raw) as unknown;
-		if (Array.isArray(parsed)) {
-			return parsed as LlmsProviders.MessageWithMetadata[];
+		const lines = createInterface({
+			input: createReadStream(path, { encoding: "utf8" }),
+			crlfDelay: Number.POSITIVE_INFINITY,
+		});
+		for await (const line of lines) {
+			history.pushLine(line);
+			active.pushLine(line);
 		}
-		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-			const messages = (parsed as { messages?: unknown }).messages;
-			if (Array.isArray(messages)) {
-				return messages as LlmsProviders.MessageWithMetadata[];
-			}
-		}
-		return [];
 	} catch {
-		return [];
+		return { history: [], active: [] };
 	}
+	return {
+		history: history.result()?.messages ?? [],
+		active: active.result()?.messages ?? [],
+	};
+}
+
+/** Like `readPersistedMessagesFile`, with the recorded system prompt. */
+export async function readPersistedTranscript(
+	messagesPath?: string | null,
+	options?: { view?: MessagesFileView },
+): Promise<{
+	messages: LlmsProviders.MessageWithMetadata[];
+	systemPrompt?: string;
+}> {
+	const path = messagesPath?.trim();
+	if (!path || !existsSync(path)) return { messages: [] };
+	const reader = new MessagesFileReader<LlmsProviders.MessageWithMetadata>(
+		options?.view,
+	);
+	try {
+		const lines = createInterface({
+			input: createReadStream(path, { encoding: "utf8" }),
+			crlfDelay: Number.POSITIVE_INFINITY,
+		});
+		for await (const line of lines) reader.pushLine(line);
+	} catch {
+		return { messages: [] };
+	}
+	const parsed = reader.result();
+	return {
+		messages: parsed?.messages ?? [],
+		...(parsed?.systemPrompt !== undefined
+			? { systemPrompt: parsed.systemPrompt }
+			: {}),
+	};
 }
 
 export function cloneAccumulatedUsage(

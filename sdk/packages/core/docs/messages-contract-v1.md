@@ -1,39 +1,81 @@
-# messages.json contract — v1
+# Session transcript contract — v1
 
-This document describes the persisted session messages artifact written by
+This document describes the persisted session transcript written by
 `@cline/core` at:
 
 ```
-~/.cline/data/sessions/<sessionId>/<sessionId>.messages.json
+~/.cline/data/sessions/<sessionId>/<sessionId>.messages.jsonl
 ```
+
+Subagent and teammate transcripts live in the root session's directory as
+`<fileStem>.messages.jsonl`.
 
 It is the canonical replay/export artifact. Downstream consumers (for example,
 ATIF converters) should be able to reconstruct a full session trajectory from
 this file alone. `hooks.jsonl` in the same directory is observability/debug
 telemetry and is not required for replay or export.
 
-The schema is versioned by the top-level `version` field. This document
+The schema is versioned by the header's `version` field. This document
 describes **version `1`**.
 
 ## File-level shape
 
+The file is [JSON Lines](https://jsonlines.org/): one JSON object per line,
+each tagged with a `type`.
+
 ```jsonc
-{
-  "version": 1,
-  "updated_at": "2026-04-22T17:42:10.123Z",
-  "agent": "lead" | "subagent" | "teammate",
-  "sessionId": "<session-id>",
-  "taskType": "...",              // optional; present for subagent/team runs
-  "messages": [ /* see below */ ],
-  "system_prompt": "..."          // optional
-}
+// Line 1: the session header.
+{"type": "session", "version": 1,
+ "agent": "lead" | "subagent" | "teammate",
+ "sessionId": "<session-id>",
+ "taskType": "...",               // optional; present for subagent/team runs
+ "origin": { "source": "...", "mode": "...", "sessionId": "..." },
+ "created_at": "2026-04-22T17:42:10.123Z"}  // optional
+// Then, in order, one record per message (see below).
+{"type": "message", "message": { /* stored message */ }}
+// Anywhere after the header: the system prompt. The last record wins;
+// `null` clears it.
+{"type": "system_prompt", "system_prompt": "..." | null}
+// A compaction: the `carried` message records right after it are the
+// compacted context (summary plus kept messages) that replaced everything
+// before it. `reason` is `auto`, `manual`, `imported` or `reset`.
+{"type": "compaction", "carried": 3, "ts": "2026-04-22T17:50:00.000Z", "reason": "auto"}
 ```
 
-Producer: [`buildMessagesFilePayload`](../src/services/session-data.ts).
+A transcript has two views:
+
+- **History**: every `message` record except the ones a `compaction`
+  record carries, in file order. These are the messages as they were
+  produced; UIs, export and search read this view.
+- **Active context**: the `message` records after the last `compaction`
+  record, carried ones included (the whole file when there is none). This
+  is what the session holds in memory and what a resumed session continues
+  from.
+
+- There is no `updated_at`; use the file's modification time.
+- Readers skip lines that do not parse, so a write interrupted mid-line
+  loses at most that record.
+- Writers append new messages. When messages of the active context change
+  (rewind, metadata merged into a finished turn), the file is truncated
+  after the last unchanged message and the rest is re-appended. Nothing
+  before the last `compaction` record is ever rewritten.
+- When a carried message itself changes (for example the session was
+  restored to an earlier state), the writer appends a new `compaction`
+  record with reason `reset` instead of rewriting, carrying as many
+  messages as the previous segment held. Nothing written as history is
+  lost, but a restore to older messages can repeat some of them in the
+  history view.
+
+Codec: [`parseMessagesFile`, `MessagesFileReader` and `serializeMessagesFile`](../../shared/src/session/messages-file.ts)
+in `@cline/shared`. Producer:
+[`JsonlTranscriptWriter`](../src/session/stores/jsonl-transcript-writer.ts),
+which [`SessionManifestStore`](../src/session/stores/session-manifest-store.ts)
+uses with the per-message normalization in
+[`session-data.ts`](../src/services/session-data.ts).
 
 ## Message shape
 
-Each entry in `messages[]` is a normalized stored message:
+Each `message` record's `message` is a normalized stored message:
 
 ```jsonc
 {
@@ -127,16 +169,16 @@ team-task session paths.
 
 ## Versioning
 
-The top-level `version` field is a number. Today it is `1`. Any
+The header's `version` field is a number. Today it is `1`. Any
 backwards-incompatible change to the shape above will increment this value.
-Additive fields (new optional top-level keys, new optional message fields)
-may appear without a version bump, so consumers should tolerate unknown
-keys.
+Additive fields (new optional header keys, new record types, new optional
+message fields) may appear without a version bump, so consumers should
+tolerate unknown keys and skip records whose `type` they don't know.
 
 ## Example
 
 A golden example for v1 lives at
-[`../fixtures/messages/success.messages.json`](../fixtures/messages/success.messages.json):
+[`../fixtures/messages/success.messages.jsonl`](../fixtures/messages/success.messages.jsonl):
 single turn with reasoning + tool call + tool result + final text. It is
 provided as a copy-paste reference for downstream translators.
 

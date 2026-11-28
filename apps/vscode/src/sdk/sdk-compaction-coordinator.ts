@@ -4,10 +4,11 @@
 // VSCode compact button or slash command. This mirrors the CLI's
 // `compactCurrentSession` (apps/cli/src/runtime/interactive/session-runtime.ts):
 //
-//   1. Read the session's transcript.
+//   1. Read the session's active context (what the model currently sees).
 //   2. Run a manual SDK compaction over it (sdk-compaction.ts).
-//   3. Persist the SDK compaction sidecar so the next turn and resumes keep
-//      using the compacted working context.
+//   3. Apply it with `applySessionCompaction`, so the next turn and resumes
+//      continue from the compacted context; the transcript keeps the
+//      replaced messages as history.
 //
 // Compaction always runs against an active session. When the user compacts a
 // task opened from history (a displayed, non-running task with no active
@@ -37,7 +38,7 @@ import type { SdkSessionLifecycle } from "./sdk-session-lifecycle"
 import type { SdkSessionRebuildScheduler } from "./sdk-session-rebuild-scheduler"
 import type { SdkTaskHistory } from "./sdk-task-history"
 import { prepareTaskResumeStartInput } from "./sdk-task-resume"
-import type { SdkSessionHost } from "./session-host"
+import { readCurrentContext, type SdkSessionHost } from "./session-host"
 
 const COMPACTION_FAILURE_MESSAGE = "Couldn't compact the conversation. Please try again."
 const COMPACTION_UNSUPPORTED_MESSAGE = "Compaction is not supported by this runtime yet. Please update Cline and try again."
@@ -199,12 +200,14 @@ export class SdkCompactionCoordinator {
 	}
 
 	private async runCompaction(sdkHost: SdkSessionHost, sessionId: string): Promise<void> {
-		if (!sdkHost.updateSessionCompactionState) {
+		if (!sdkHost.applySessionCompaction) {
 			this.emitInfo(COMPACTION_UNSUPPORTED_MESSAGE, sessionId)
 			await this.options.postStateToWebview()
 			return
 		}
-		const messages = (await sdkHost.readMessages(sessionId)) as SdkMessage[]
+		// Compact what the model currently sees: the active context, not the
+		// whole history.
+		const messages = (await readCurrentContext(sdkHost, sessionId)) as SdkMessage[]
 		const messagesBefore = messages.length
 		if (messagesBefore === 0) {
 			this.emitInfo("No messages to compact.", sessionId)
@@ -252,12 +255,12 @@ export class SdkCompactionCoordinator {
 				return
 			}
 
-			if (!result.compactionState) {
-				throw new Error("Compaction did not return durable state.")
-			}
-			const persisted = await sdkHost.updateSessionCompactionState(sessionId, result.compactionState)
+			const persisted = await sdkHost.applySessionCompaction(sessionId, {
+				messages: result.messages,
+				...(result.systemPrompt !== undefined ? { systemPrompt: result.systemPrompt } : {}),
+			})
 			if (!persisted.updated) {
-				throw new Error("Compaction sidecar could not be persisted.")
+				throw new Error("Compaction could not be saved.")
 			}
 
 			this.emitCompactionRow(

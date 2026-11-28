@@ -557,7 +557,7 @@ describe("hasWorkspaceCheckpointForMessage", () => {
 
 		await expect(SdkController.prototype.hasWorkspaceCheckpointForMessage.call(controller as never, 3)).resolves.toBe(true)
 		await expect(SdkController.prototype.hasWorkspaceCheckpointForMessage.call(controller as never, 1)).resolves.toBe(false)
-		expect(readLiveMessages).toHaveBeenCalledWith("task-a")
+		expect(readLiveMessages).toHaveBeenCalledWith("task-a", { view: "history" })
 		expect(readMessages).not.toHaveBeenCalled()
 	})
 

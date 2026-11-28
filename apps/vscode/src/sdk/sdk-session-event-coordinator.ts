@@ -146,8 +146,16 @@ export class SdkSessionEventCoordinator {
 		// completed/awaiting_followup/error above; without posting here the webview would stay on
 		// the prior phase (footer stuck on the streaming/scroll state). The webview reducer gates
 		// turnState by seq, so an extra no-message post is safe.
+		//
+		// Streaming deltas are the exception: when every translated message is
+		// still partial, the webview already received them through the partial
+		// message stream (WebviewGrpcBridge), which merges them into its replica.
+		// Rebuilding and serializing the whole ExtensionState for each delta
+		// made a long transcript cost its full size per streamed chunk; the next
+		// non-partial message or the turn end posts the authoritative state.
+		const onlyPartialUpdates = result.messages.length > 0 && result.messages.every((message) => message.partial === true)
 		if (
-			result.messages.length > 0 ||
+			(result.messages.length > 0 && !onlyPartialUpdates) ||
 			result.sessionEnded ||
 			result.turnComplete ||
 			event.type === "pending_prompt_submitted"

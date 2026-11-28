@@ -6,13 +6,10 @@ import {
 	type CoreSettingsMutationResult,
 	type CoreSettingsSnapshot,
 	type CoreSettingsToggleInput,
-	createSessionCompactionState,
 	isSessionNotFoundError,
 	type PendingPromptMutationResult,
 	type ProviderSettingsManager,
-	projectSessionCompactionState,
 	readSessionCheckpointHistory,
-	type SessionCompactionState,
 	SessionSource,
 	type TeamEvent,
 	type ToolApprovalRequest,
@@ -240,7 +237,6 @@ export function createInteractiveSessionRuntime(input: {
 	const startFreshSession = async (
 		initial: MessageWithMetadata[] = [],
 		sessionMetadata?: Record<string, unknown>,
-		initialCompactionState?: SessionCompactionState,
 		// Restarting an old session associate with this ID,
 		// For continuing the same conversation, e.g. after a config change.
 		sessionId?: string,
@@ -256,7 +252,6 @@ export function createInteractiveSessionRuntime(input: {
 			toolPolicies: input.config.toolPolicies,
 			interactive: true,
 			initialMessages: initial,
-			...(initialCompactionState ? { initialCompactionState } : {}),
 			...(sessionMetadata ? { sessionMetadata } : {}),
 			localRuntime: {
 				onTeamRestored: () => {},
@@ -340,14 +335,24 @@ export function createInteractiveSessionRuntime(input: {
 		return await manager.settings.toggle(settingsInput);
 	};
 
-	const readCurrentMessages = async (): Promise<CurrentMessagesRead> => {
+	/**
+	 * Read the active session's messages: its `active` context (what the model
+	 * continues from, for restarts and compaction) or its `history` (every
+	 * message, for display).
+	 */
+	const readCurrentMessages = async (
+		view: "active" | "history",
+	): Promise<CurrentMessagesRead> => {
 		const manager = sessionManager;
 		const sessionId = activeSessionId;
 		if (!manager || !sessionId) {
 			return { messages: [], status: "read" };
 		}
 		try {
-			const messages = (await manager.readMessages(sessionId)) ?? [];
+			const messages =
+				(view === "active"
+					? await manager.readMessages(sessionId, { view: "active" })
+					: await manager.readMessages(sessionId)) ?? [];
 			return {
 				messages,
 				status: activeSessionId === sessionId ? "read" : "stale",
@@ -365,25 +370,6 @@ export function createInteractiveSessionRuntime(input: {
 		}
 	};
 
-	const readCompactionState = async (
-		sessionId: string,
-	): Promise<SessionCompactionState | undefined> => {
-		const manager = sessionManager;
-		if (!manager) {
-			return undefined;
-		}
-		try {
-			return await manager.readSessionCompactionState(sessionId);
-		} catch (error) {
-			input.config.logger?.log?.("Failed to read session compaction state", {
-				sessionId,
-				error,
-				severity: "warn",
-			});
-			return undefined;
-		}
-	};
-
 	const recoverMissingActiveSession = async (
 		error: unknown,
 	): Promise<MissingSessionRecovery> => {
@@ -397,7 +383,7 @@ export function createInteractiveSessionRuntime(input: {
 				return { messages: [] };
 			}
 			const messages = await manager
-				.readMessages(missingSessionId)
+				.readMessages(missingSessionId, { view: "active" })
 				.catch(() => []);
 			input.config.logger?.log("Recovering missing interactive session", {
 				sessionId: missingSessionId,
@@ -416,15 +402,6 @@ export function createInteractiveSessionRuntime(input: {
 			missingSessionRecoveryPromise = undefined;
 		});
 		return await missingSessionRecoveryPromise;
-	};
-
-	const readCurrentCompactionState = async (): Promise<
-		SessionCompactionState | undefined
-	> => {
-		if (!activeSessionId) {
-			return undefined;
-		}
-		return await readCompactionState(activeSessionId);
 	};
 
 	const stopCurrentSession = async (): Promise<void> => {
@@ -464,7 +441,6 @@ export function createInteractiveSessionRuntime(input: {
 	const restartWithMessages = async (
 		messages: MessageWithMetadata[],
 		sessionMetadata?: Record<string, unknown>,
-		initialCompactionState?: SessionCompactionState,
 		options?: { preserveSessionId?: boolean },
 	): Promise<void> => {
 		// Config-only restarts (model/mode/account changes) continue the same
@@ -484,12 +460,7 @@ export function createInteractiveSessionRuntime(input: {
 		const restart = (async () => {
 			await stopCurrentSession();
 			clearActiveSession();
-			await startFreshSession(
-				messages,
-				sessionMetadata,
-				initialCompactionState,
-				reuseSessionId,
-			);
+			await startFreshSession(messages, sessionMetadata, reuseSessionId);
 		})().catch((error) => {
 			startupError = error;
 			throw error;
@@ -508,31 +479,18 @@ export function createInteractiveSessionRuntime(input: {
 	};
 
 	const restartWithCurrentMessages = async (): Promise<void> => {
-		const [{ messages, status }, compactionState] = await Promise.all([
-			readCurrentMessages(),
-			readCurrentCompactionState(),
-		]);
+		const { messages, status } = await readCurrentMessages("active");
 		if (status !== "read") {
 			// If reading recovered a missing hub session, the current messages are
 			// already in the replacement session. If the read is stale, another async
 			// operation changed the active session while this read was in flight.
 			return;
 		}
-		const projectedMessages = compactionState
-			? projectSessionCompactionState(compactionState, messages)
-			: undefined;
-		await restartWithMessages(
-			messages,
-			undefined,
-			projectedMessages
-				? createSessionCompactionState({
-						sourceMessages: messages,
-						compactedMessages: projectedMessages,
-						systemPrompt: compactionState?.system_prompt,
-					})
-				: undefined,
-			{ preserveSessionId: true },
-		);
+		// Same session id: the transcript keeps its history, and the restarted
+		// session continues from the active context.
+		await restartWithMessages(messages, undefined, {
+			preserveSessionId: true,
+		});
 	};
 
 	const updateCurrentSessionConnection = async (
@@ -651,19 +609,18 @@ export function createInteractiveSessionRuntime(input: {
 		}
 		const forkedFromSessionId = activeSessionId;
 		const sessionRecord = await manager.get(forkedFromSessionId);
-		const messages = await manager
-			.readMessages(forkedFromSessionId)
-			.catch(() => undefined);
-		if (!messages) {
+		const [messages, activeMessages] = await Promise.all([
+			manager.readMessages(forkedFromSessionId).catch(() => undefined),
+			manager
+				.readMessages(forkedFromSessionId, { view: "active" })
+				.catch(() => undefined),
+		]);
+		if (!messages || !activeMessages) {
 			return undefined;
 		}
 		if (messages.length === 0) {
 			throw new Error("Cannot fork an empty session.");
 		}
-		const compactionState = await readCompactionState(forkedFromSessionId);
-		const projectedMessages = compactionState
-			? projectSessionCompactionState(compactionState, messages)
-			: undefined;
 		await manager.stop(forkedFromSessionId);
 		const forkMetadata = buildForkSessionMetadata({
 			forkedFromSessionId,
@@ -671,29 +628,16 @@ export function createInteractiveSessionRuntime(input: {
 			sourceSession: sessionRecord,
 			messages,
 		});
-		await startFreshSession(
-			messages,
-			forkMetadata,
-			projectedMessages
-				? createSessionCompactionState({
-						sourceMessages: messages,
-						compactedMessages: projectedMessages,
-						systemPrompt: compactionState?.system_prompt,
-					})
-				: undefined,
-		);
-		// Report carried context from what the new session actually accepted:
-		// the host can reject the inherited state (e.g. stale anchor), and the
-		// UI must not claim a carry-over that did not happen.
-		const acceptedState = projectedMessages
-			? await readCompactionState(activeSessionId)
-			: undefined;
+		// The fork continues from the source's active context: after a
+		// compaction that is the compacted context, not the whole history.
+		await startFreshSession(activeMessages, forkMetadata);
+		const compacted = activeMessages.length < messages.length;
 		return {
 			forkedFromSessionId,
 			newSessionId: activeSessionId,
-			carriedWorkingContext: acceptedState
+			carriedWorkingContext: compacted
 				? {
-						workingContextMessages: acceptedState.messages.length,
+						workingContextMessages: activeMessages.length,
 						canonicalMessages: messages.length,
 					}
 				: undefined,
@@ -708,12 +652,17 @@ export function createInteractiveSessionRuntime(input: {
 		if (!sessionRecord) {
 			throw new Error(`Session ${sessionId} was not found.`);
 		}
-		const messages = await loadInteractiveResumeMessages(manager, sessionId);
-		if (!messages || messages.length === 0) {
+		const [activeMessages, messages] = await Promise.all([
+			loadInteractiveResumeMessages(manager, sessionId),
+			manager.readMessages(sessionId),
+		]);
+		if (!activeMessages || activeMessages.length === 0) {
 			throw new Error(`Session ${sessionId} has no messages to resume.`);
 		}
 		await stopCurrentSession();
-		await startResumedSession(sessionId, messages);
+		await startResumedSession(sessionId, activeMessages);
+		// The caller displays the whole history; the session holds only the
+		// active context.
 		return messages;
 	};
 
@@ -733,7 +682,7 @@ export function createInteractiveSessionRuntime(input: {
 		if (!manager || !sourceSessionId) {
 			return { messagesBefore: 0, messagesAfter: 0, compacted: false };
 		}
-		const { messages, status } = await readCurrentMessages();
+		const { messages, status } = await readCurrentMessages("active");
 		if (status === "stale" || (status === "recovered" && !activeSessionId)) {
 			return { messagesBefore: 0, messagesAfter: 0, compacted: false };
 		}
@@ -766,31 +715,27 @@ export function createInteractiveSessionRuntime(input: {
 				manualCompactionAbortController = undefined;
 			}
 		}
-		if (!result.compacted) {
+		if (!result.compaction) {
 			return {
 				messagesBefore,
 				messagesAfter: messagesBefore,
 				compacted: false,
 			};
 		}
-		if (!result.compactionState) {
-			return {
-				messagesBefore,
-				messagesAfter: messagesBefore,
-				compacted: false,
-			};
-		}
-		const updated = await manager.updateSessionCompactionState(
+		const updated = await manager.applySessionCompaction(
 			sourceSessionId,
-			result.compactionState,
+			result.compaction,
 		);
 		if (!updated.updated) {
 			throw new Error("Compaction could not be saved. Try again.");
 		}
+		const history = await manager
+			.readMessages(sourceSessionId)
+			.catch(() => undefined);
 		return {
 			messagesBefore,
-			messagesAfter: result.canonicalMessages.length,
-			workingContextMessagesAfter: result.compactionState?.messages.length,
+			messagesAfter: history?.length ?? messagesBefore,
+			workingContextMessagesAfter: result.compaction.messages.length,
 			compacted: true,
 		};
 	};
@@ -810,7 +755,7 @@ export function createInteractiveSessionRuntime(input: {
 			return undefined;
 		}
 		const checkpointHistory = readSessionCheckpointHistory(sessionRecord);
-		const { messages, status } = await readCurrentMessages();
+		const { messages, status } = await readCurrentMessages("history");
 		if (status !== "read") {
 			return undefined;
 		}

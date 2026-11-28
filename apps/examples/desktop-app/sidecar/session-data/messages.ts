@@ -8,6 +8,8 @@ import {
 import {
 	isGeneratedMedia,
 	type MessageWithMetadata,
+	parseMessagesFile,
+	serializeMessagesFile,
 	validateImageMedia,
 } from "@cline/shared";
 import {
@@ -185,13 +187,10 @@ export function readPersistedChatMessages(
 		return null;
 	}
 	try {
-		const parsed = JSON.parse(readFileSync(path, "utf8")) as
-			| { messages?: MessageWithMetadata[] }
-			| MessageWithMetadata[];
-		if (Array.isArray(parsed)) {
-			return parsed;
-		}
-		return Array.isArray(parsed.messages) ? parsed.messages : [];
+		return (
+			parseMessagesFile<MessageWithMetadata>(readFileSync(path, "utf8"))
+				?.messages ?? null
+		);
 	} catch {
 		return null;
 	}
@@ -776,16 +775,24 @@ export function persistSessionMessages(
 ) {
 	const writePath = sharedSessionMessagesWritePath(sessionId);
 	mkdirSync(dirname(writePath), { recursive: true });
+	// Keep the header the SDK wrote (agent, origin) when there is one.
+	type Header = Parameters<typeof serializeMessagesFile>[0]["header"];
+	let header: Header = { sessionId };
+	if (existsSync(writePath)) {
+		try {
+			const {
+				type: _type,
+				version: _version,
+				...existing
+			} = parseMessagesFile(readFileSync(writePath, "utf8"))?.header ?? {};
+			header = { ...(existing as Header), sessionId };
+		} catch {
+			// Unreadable transcript: rewrite it with a minimal header.
+		}
+	}
 	writeFileSync(
 		writePath,
-		JSON.stringify(
-			{
-				messages: persistedMessages,
-				ts: nowMs(),
-			},
-			null,
-			2,
-		),
+		serializeMessagesFile({ header, messages: persistedMessages }),
 	);
 }
 

@@ -397,7 +397,7 @@ describe("runHistoryExport", () => {
 
 		expect(code).toBe(1);
 		expect(io.writeErr).toHaveBeenCalledWith(
-			"Session sess_missing not found or has no messages.json",
+			"Session sess_missing not found or has no messages",
 		);
 	});
 });

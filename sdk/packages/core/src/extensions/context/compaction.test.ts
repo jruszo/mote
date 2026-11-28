@@ -4,15 +4,10 @@ import {
 	type MessageWithMetadata,
 } from "@cline/shared";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import {
-	createSessionCompactionState,
-	projectSessionCompactionState,
-} from "../../session/models/session-compaction";
 import type { CoreCompactionContext } from "../../types/config";
 import { buildAgenticSummaryInputBudget } from "./agentic-compaction";
 import { runBasicCompaction } from "./basic-compaction";
 import {
-	createCompactionStateAwarePrepareTurn,
 	createContextCompactionPrepareTurn,
 	createImportedHistoryCompactionPrepareTurn,
 } from "./compaction";
@@ -111,6 +106,62 @@ function assertBasicCompactionResult(
 }
 
 describe("createTokenEstimator", () => {
+	it("reuses the estimate for a re-created message with the same id and content", () => {
+		const estimateMessageTokens = createTokenEstimator();
+		const build = (): MessageWithMetadata => ({
+			id: "msg_1",
+			role: "user",
+			content: [{ type: "text", text: "a long tool transcript ".repeat(200) }],
+		});
+		const first = estimateMessageTokens(build());
+		const stringify = vi.spyOn(JSON, "stringify");
+		try {
+			expect(estimateMessageTokens(build())).toBe(first);
+			expect(stringify).not.toHaveBeenCalled();
+		} finally {
+			stringify.mockRestore();
+		}
+	});
+
+	it("re-estimates a message whose content changed under the same id", () => {
+		const estimateMessageTokens = createTokenEstimator();
+		const long = estimateMessageTokens({
+			id: "msg_1",
+			role: "user",
+			content: [{ type: "text", text: "x".repeat(3_000) }],
+		});
+		const truncated = estimateMessageTokens({
+			id: "msg_1",
+			role: "user",
+			content: [{ type: "text", text: "x".repeat(300) }],
+		});
+		expect(truncated).toBeLessThan(long);
+		expect(truncated).toBe(
+			Math.ceil(
+				JSON.stringify({
+					id: "msg_1",
+					role: "user",
+					content: [{ type: "text", text: "x".repeat(300) }],
+				}).length / 3,
+			),
+		);
+	});
+
+	it("does not share estimates between different ids", () => {
+		const estimateMessageTokens = createTokenEstimator();
+		const short = estimateMessageTokens({
+			id: "a",
+			role: "user",
+			content: "short",
+		});
+		const long = estimateMessageTokens({
+			id: "b",
+			role: "user",
+			content: "much longer content ".repeat(50),
+		});
+		expect(long).toBeGreaterThan(short);
+	});
+
 	it("does not treat cumulative request metrics as per-message token counts", () => {
 		const estimateMessageTokens = createTokenEstimator();
 		const message: MessageWithMetadata = {
@@ -1227,6 +1278,54 @@ describe("createContextCompactionPrepareTurn", () => {
 		expect(compacted).toBe(messages);
 	});
 
+	it("skips whole-request diagnostics on turns that do not compact", async () => {
+		const logger = { debug: vi.fn(), log: vi.fn() };
+		const prepareTurn = createContextCompactionPrepareTurn({
+			providerId: "openrouter",
+			modelId: "minimax/minimax-m3",
+			providerConfig: {
+				providerId: "openrouter",
+				modelId: "minimax/minimax-m3",
+			} as LlmsProviders.ProviderConfig,
+			compaction: { enabled: true, strategy: "basic" },
+			logger,
+		});
+		const messages: LlmsProviders.Message[] = [
+			{ role: "user", content: "hello" },
+			{ role: "assistant", content: "hi" },
+		];
+		const stringify = vi.spyOn(JSON, "stringify");
+		const result = await prepareTurn?.({
+			agentId: "agent-1",
+			conversationId: "conv-1",
+			parentAgentId: null,
+			iteration: 1,
+			abortSignal: new AbortController().signal,
+			systemPrompt: "You are helpful.",
+			tools: [],
+			messages,
+			apiMessages: messages,
+			model: {
+				id: "minimax/minimax-m3",
+				provider: "openrouter",
+				info: { id: "minimax/minimax-m3", maxInputTokens: 1_000_000 },
+			},
+		});
+		const requestSerialized = stringify.mock.calls.some(
+			([value]) => value === messages,
+		);
+		stringify.mockRestore();
+
+		expect(result).toBeUndefined();
+		expect(requestSerialized).toBe(false);
+		const diagnostics = logger.debug.mock.calls.find(
+			([message]) => message === "Context compaction diagnostics",
+		)?.[1];
+		expect(diagnostics).toMatchObject({ shouldCompact: false });
+		expect(diagnostics).not.toHaveProperty("apiMessagesJsonChars");
+		expect(diagnostics).not.toHaveProperty("toolResultCount");
+	});
+
 	it("does not truncate a shallow first task prompt below the trigger for high-output models", async () => {
 		const prepareTurn = createContextCompactionPrepareTurn({
 			providerId: "openrouter",
@@ -2090,7 +2189,10 @@ describe("createContextCompactionPrepareTurn", () => {
 			model: { id: "mock-model", provider: "anthropic" },
 		});
 		if (outcome === "success")
-			await expect(pending).resolves.toEqual({ messages });
+			await expect(pending).resolves.toEqual({
+				messages,
+				replaceTranscript: true,
+			});
 		else await expect(pending).rejects.toBe(error);
 		// Stopping a later turn must not count a compaction that already ended.
 		controller.abort();
@@ -4808,6 +4910,8 @@ describe("createContextCompactionPrepareTurn", () => {
 		});
 
 		expect(firstResult?.messages).toBeDefined();
+		// A compaction replaces the session transcript, not just this request.
+		expect(firstResult?.replaceTranscript).toBe(true);
 		const firstAfterTokens = firstResult?.messages.reduce(
 			(total, message) => total + estimateMessageTokens(message),
 			0,
@@ -4833,207 +4937,5 @@ describe("createContextCompactionPrepareTurn", () => {
 		});
 
 		expect(secondResult).toBeUndefined();
-	});
-
-	it("projects existing sidecar state without a compact fn (manual /compact with auto-compaction disabled)", async () => {
-		const originalMessages: LlmsProviders.Message[] = [
-			{ role: "user", content: "original request" },
-			{ role: "assistant", content: "original answer" },
-		];
-		const compactedMessages: LlmsProviders.Message[] = [
-			{ role: "user", content: "summary of the session so far" },
-		];
-		const existingState = createSessionCompactionState({
-			sourceMessages: originalMessages,
-			compactedMessages,
-			updatedAt: "2026-01-01T00:00:00.000Z",
-		});
-		const saveState = vi.fn();
-		const prepareTurn = createCompactionStateAwarePrepareTurn({
-			compact: undefined,
-			getState: () => existingState,
-			prepareApiMessages: async (messages) => messages,
-			saveState,
-		});
-		const currentMessages: LlmsProviders.Message[] = [
-			...originalMessages,
-			{ role: "user", content: "follow-up request" },
-		];
-
-		const result = await prepareTurn({
-			agentId: "agent-1",
-			conversationId: "conv-1",
-			parentAgentId: null,
-			iteration: 1,
-			abortSignal: new AbortController().signal,
-			systemPrompt: "",
-			tools: [],
-			messages: currentMessages,
-			apiMessages: currentMessages,
-			model: {
-				id: "mock-model",
-				provider: "anthropic",
-				info: { id: "mock-model", maxInputTokens: 100_000 },
-			},
-		});
-
-		expect(result?.messages).toEqual([
-			...compactedMessages,
-			{ role: "user", content: "follow-up request" },
-		]);
-		expect(saveState).not.toHaveBeenCalled();
-	});
-
-	it("runs the projected transcript through prepareApiMessages before re-compaction estimates it", async () => {
-		const originalMessages: LlmsProviders.Message[] = [
-			{ role: "user", content: "original request" },
-			{ role: "assistant", content: "original answer" },
-		];
-		const existingState = createSessionCompactionState({
-			sourceMessages: originalMessages,
-			compactedMessages: [{ role: "user", content: "summary" }],
-			updatedAt: "2026-01-01T00:00:00.000Z",
-		});
-		const compact = vi.fn().mockResolvedValue(undefined);
-		const prepareApiMessages = vi.fn(
-			async (messages: LlmsProviders.Message[]) =>
-				messages.map((message) =>
-					typeof message.content === "string"
-						? { ...message, content: message.content.slice(0, 8_000) }
-						: message,
-				),
-		);
-		const prepareTurn = createCompactionStateAwarePrepareTurn({
-			compact,
-			getState: () => existingState,
-			prepareApiMessages,
-		});
-		const tail: LlmsProviders.Message[] = [
-			{ role: "user", content: "x".repeat(50_000) },
-		];
-		const currentMessages: LlmsProviders.Message[] = [
-			...originalMessages,
-			...tail,
-		];
-
-		await prepareTurn({
-			agentId: "agent-1",
-			conversationId: "conv-1",
-			parentAgentId: null,
-			iteration: 1,
-			abortSignal: new AbortController().signal,
-			systemPrompt: "",
-			tools: [],
-			messages: currentMessages,
-			apiMessages: await prepareApiMessages(currentMessages),
-			model: {
-				id: "mock-model",
-				provider: "anthropic",
-				info: { id: "mock-model", maxInputTokens: 100_000 },
-			},
-		});
-
-		const projected = [{ role: "user", content: "summary" }, ...tail];
-		expect(prepareApiMessages).toHaveBeenLastCalledWith(projected);
-		expect(compact).toHaveBeenCalledTimes(1);
-		const compactContext = compact.mock.calls[0][0];
-		expect(compactContext.messages).toEqual(projected);
-		expect(compactContext.apiMessages).toEqual([
-			{ role: "user", content: "summary" },
-			{ role: "user", content: "x".repeat(8_000) },
-		]);
-	});
-
-	it("keeps stale sidecar state when replacement compaction returns no result", async () => {
-		const originalMessages: LlmsProviders.Message[] = [
-			{ role: "user", content: "original" },
-		];
-		const existingState = createSessionCompactionState({
-			sourceMessages: originalMessages,
-			compactedMessages: [{ role: "user", content: "summary" }],
-			updatedAt: "2026-01-01T00:00:00.000Z",
-		});
-		const compact = vi.fn().mockResolvedValue(undefined);
-		const saveState = vi.fn();
-		const prepareTurn = createCompactionStateAwarePrepareTurn({
-			compact,
-			getState: () => existingState,
-			prepareApiMessages: async (messages) => messages,
-			saveState,
-		});
-		const currentMessages: LlmsProviders.Message[] = [
-			{ role: "user", content: "edited original" },
-			{ role: "assistant", content: "tail" },
-		];
-
-		const result = await prepareTurn({
-			agentId: "agent-1",
-			conversationId: "conv-1",
-			parentAgentId: null,
-			iteration: 1,
-			abortSignal: new AbortController().signal,
-			systemPrompt: "",
-			tools: [],
-			messages: currentMessages,
-			apiMessages: currentMessages,
-			model: {
-				id: "mock-model",
-				provider: "anthropic",
-				info: { id: "mock-model", maxInputTokens: 100_000 },
-			},
-		});
-
-		expect(result).toBeUndefined();
-		expect(compact).toHaveBeenCalledWith(
-			expect.objectContaining({ messages: currentMessages }),
-		);
-		expect(saveState).not.toHaveBeenCalled();
-	});
-
-	it("passes the exact source messages to saveState so hosts can validate against them", async () => {
-		// Regression: local-runtime-host validated the persist by projecting the
-		// state against agent.getMessages(), which mid-turn can legally differ
-		// from the transcript the prepareTurn context carries (the state's hash
-		// input) — so auto-compaction persists were spuriously skipped as stale.
-		// saveState must receive the same messages the hash was computed over.
-		const compact = vi.fn().mockResolvedValue({
-			messages: [{ role: "user", content: "summary" }],
-		});
-		const saveState = vi.fn();
-		const prepareTurn = createCompactionStateAwarePrepareTurn({
-			compact,
-			getState: () => undefined,
-			prepareApiMessages: async (messages) => messages,
-			saveState,
-		});
-		const currentMessages: LlmsProviders.Message[] = [
-			{ role: "user", content: "task" },
-			{ role: "assistant", content: "answer" },
-			{ role: "user", content: "follow-up" },
-		];
-
-		await prepareTurn({
-			agentId: "agent-1",
-			conversationId: "conv-1",
-			parentAgentId: null,
-			iteration: 1,
-			abortSignal: new AbortController().signal,
-			systemPrompt: "",
-			tools: [],
-			messages: currentMessages,
-			apiMessages: currentMessages,
-			model: {
-				id: "mock-model",
-				provider: "anthropic",
-				info: { id: "mock-model", maxInputTokens: 100_000 },
-			},
-		});
-
-		expect(saveState).toHaveBeenCalledTimes(1);
-		const [savedState, sourceMessages] = saveState.mock.calls[0];
-		expect(sourceMessages).toBe(currentMessages);
-		expect(
-			projectSessionCompactionState(savedState, currentMessages),
-		).toBeDefined();
 	});
 });

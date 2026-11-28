@@ -21,7 +21,7 @@
 
 import { randomUUID } from "node:crypto";
 import type { AgentRuntime } from "@cline/agents";
-import { createAgentRuntime } from "@cline/agents";
+import { createAgentRuntime, readSnapshotMessagesShared } from "@cline/agents";
 import {
 	type AgentConfig,
 	type AgentEvent,
@@ -78,7 +78,10 @@ import { ConversationStore } from "../../session/stores/conversation-store";
 import {
 	agentMessagesToMessages,
 	agentMessagesToMessagesWithMetadata,
+	agentMessageToMessageWithMetadata,
 	messagesToAgentMessages,
+	messageToAgentMessages,
+	sharedAgentMessageToMessageWithMetadata,
 } from "../config/agent-message-codec";
 import { createAgentRuntimeConfig } from "../config/agent-runtime-config-builder";
 import {
@@ -336,6 +339,8 @@ export class SessionRuntime {
 	readonly telemetry?: ITelemetryService;
 	private readonly conversation: ConversationStore;
 	private readonly toolResultCache: ToolResultCache;
+	/** Provider-request build from this turn's `prepareTurn`, if any. */
+	private pendingRequestBuild: RequestBuild | undefined;
 	private cacheableToolNames = new Set<string>();
 	private readonly maxCachedResultChars: number;
 	private pendingTerminalError:
@@ -1215,14 +1220,22 @@ export class SessionRuntime {
 						typeof previewText === "string" &&
 						previewText.length > this.maxCachedResultChars
 					) {
-						const { text } = prepareToolResultRecovery(result.output);
-						if (typeof text === "string")
-							this.toolResultCache.store(ctx.toolCall.toolCallId, text);
+						// The full output stays in the transcript, so the cache keeps a
+						// reference and renders the YAML recovery copy only when it is
+						// read, instead of holding a second copy of every large result.
+						const output = result.output;
+						this.toolResultCache.storeLazy(
+							ctx.toolCall.toolCallId,
+							Buffer.byteLength(previewText),
+							() => prepareToolResultRecovery(output).text ?? "",
+						);
 					}
 				}
 				return control;
 			},
 			beforeModel: async (ctx) => {
+				const build = this.pendingRequestBuild;
+				this.pendingRequestBuild = undefined;
 				const stopped = await trackerSettled();
 				if (stopped) return stopped;
 				const control = await hooks.beforeModel?.(ctx);
@@ -1230,8 +1243,13 @@ export class SessionRuntime {
 					return control;
 				}
 				const messages = control?.messages ?? ctx.request.messages;
-				const preparedMessages =
-					await this.prepareMessagesForModelRequest(messages);
+				const reusable =
+					build !== undefined &&
+					control?.messages === undefined &&
+					isUnchangedRequest(messages, build);
+				const preparedMessages = reusable
+					? requestMessagesFromApiMessages(build.apiMessages)
+					: await this.prepareMessagesForModelRequest(messages);
 				return {
 					...control,
 					messages: preparedMessages,
@@ -1258,8 +1276,23 @@ export class SessionRuntime {
 		}
 
 		return async (context) => {
-			const messages = agentMessagesToMessagesWithMetadata(context.messages);
+			// Request messages are the runtime's frozen transcript messages, the
+			// same objects every turn. Converting each once (memoized) keeps the
+			// per-message caches in compaction (token estimates) and
+			// MessageBuilder (incremental reindex) hitting turn after turn.
+			const messages = context.messages.map((message) =>
+				Object.isFrozen(message)
+					? sharedAgentMessageToMessageWithMetadata(message)
+					: agentMessageToMessageWithMetadata(message),
+			);
 			const apiMessages = await this.prepareProviderMessagesForApi(messages);
+			// The beforeModel bridge builds the provider request from these same
+			// messages; remember this build so it can be reused when nothing
+			// changes the request in between (no compaction, no hook edits).
+			this.pendingRequestBuild = recordRequestBuild(
+				context.messages,
+				apiMessages,
+			);
 			const result = await prepareTurn({
 				agentId: context.agentId,
 				conversationId:
@@ -1283,6 +1316,15 @@ export class SessionRuntime {
 			if (!result) {
 				return undefined;
 			}
+			const replaceTranscript =
+				result.replaceTranscript === true && result.messages !== undefined;
+			if (replaceTranscript && result.messages) {
+				await this.recordTranscriptCompaction(
+					messages,
+					result.messages,
+					result.systemPrompt ?? context.systemPrompt,
+				);
+			}
 			return {
 				...(result.messages
 					? { messages: messagesToAgentMessages(result.messages) }
@@ -1290,8 +1332,31 @@ export class SessionRuntime {
 				...(result.systemPrompt !== undefined
 					? { systemPrompt: result.systemPrompt }
 					: {}),
+				...(replaceTranscript ? { replaceTranscript: true } : {}),
 			};
 		};
+	}
+
+	/**
+	 * A compaction replaces the transcript. Bring the conversation store up to
+	 * the runtime's current messages first (it can lag mid-run), let the host
+	 * record the cut with everything said so far (display-only entries
+	 * included) as history, then make the compacted messages the store's
+	 * transcript: the replaced history stays on disk only.
+	 */
+	private async recordTranscriptCompaction(
+		current: MessageWithMetadata[],
+		compacted: MessageWithMetadata[],
+		systemPrompt: string | undefined,
+	): Promise<void> {
+		this.conversation.replaceMessages(current);
+		const replaced = this.conversation.getMessages();
+		await this.config.onTranscriptCompacted?.({
+			messages: [...replaced],
+			compacted,
+			...(systemPrompt ? { systemPrompt } : {}),
+		});
+		this.conversation.replaceTranscript(compacted);
 	}
 
 	private async prepareMessagesForModelRequest(
@@ -1326,9 +1391,12 @@ export class SessionRuntime {
 		switch (event.type) {
 			case "message-added":
 			case "assistant-message": {
-				this.syncConversationFromRuntimeMessage(event.snapshot.messages, [
-					event.message,
-				]);
+				// Read the transcript without the snapshot's defensive deep copy:
+				// it is converted (once per message, memoized) and never mutated.
+				this.syncConversationFromRuntimeMessage(
+					readSnapshotMessagesShared(event.snapshot),
+					[event.message],
+				);
 				break;
 			}
 			case "turn-started": {
@@ -1470,7 +1538,7 @@ export class SessionRuntime {
 	): void {
 		if (snapshotMessages.length > 0) {
 			this.conversation.replaceMessages(
-				agentMessagesToMessagesWithMetadata(snapshotMessages),
+				snapshotMessages.map(sharedAgentMessageToMessageWithMetadata),
 			);
 			return;
 		}
@@ -1699,4 +1767,85 @@ async function buildUserTurnContent(
 
 function tryGetModelInfo(config: AgentConfig): ModelInfo | undefined {
 	return resolveKnownModelsFromConfig(config)?.[config.modelId];
+}
+
+/**
+ * A provider-request build made in the `prepareTurn` bridge and the request
+ * it was built from.
+ */
+interface RequestBuild {
+	requestMessages: readonly AgentMessage[];
+	/** The request's elements at build time. */
+	items: readonly AgentMessage[];
+	apiMessages: readonly MessageWithMetadata[];
+}
+
+function recordRequestBuild(
+	requestMessages: readonly AgentMessage[],
+	apiMessages: readonly MessageWithMetadata[],
+): RequestBuild {
+	return { requestMessages, items: requestMessages.slice(), apiMessages };
+}
+
+/**
+ * True when `messages` is the request a build was made from and nothing has
+ * changed it since: same array, same elements, all frozen. The runtime
+ * freezes every request message, so a hook can only change the request by
+ * returning new messages, which this detects by identity.
+ */
+function isUnchangedRequest(
+	messages: readonly AgentMessage[],
+	build: RequestBuild,
+): boolean {
+	if (messages !== build.requestMessages) return false;
+	if (messages.length !== build.items.length) return false;
+	for (let i = 0; i < messages.length; i++) {
+		const message = messages[i];
+		if (message !== build.items[i] || !Object.isFrozen(message)) return false;
+	}
+	return true;
+}
+
+/**
+ * The model request from a `buildForApi` result, in the same shape the
+ * `beforeModel` bridge's own build produces: provider messages carry only
+ * role and content (`agentMessagesToMessages` drops ids, timestamps and
+ * metadata), then split back into agent messages.
+ */
+function requestMessagesFromApiMessages(
+	apiMessages: readonly MessageWithMetadata[],
+): AgentMessage[] {
+	return apiMessages.flatMap((message) => {
+		let converted = requestMessagesByApiMessage.get(message);
+		if (!converted) {
+			converted = messageToAgentMessages({
+				role: message.role,
+				content: message.content,
+			});
+			for (const agentMessage of converted) freezeRequestMessage(agentMessage);
+			requestMessagesByApiMessage.set(message, converted);
+		}
+		return converted;
+	});
+}
+
+/**
+ * Request messages per `buildForApi` message. MessageBuilder reuses the
+ * projection of unchanged history, so most of each turn's request converts
+ * from cache. They are frozen, so the runtime uses them as-is instead of
+ * copying them, and nothing can change a cached one.
+ */
+const requestMessagesByApiMessage = new WeakMap<
+	MessageWithMetadata,
+	AgentMessage[]
+>();
+
+/** Freeze a request message one level deep, as the agents runtime does. */
+function freezeRequestMessage(message: AgentMessage): void {
+	for (const part of message.content) Object.freeze(part);
+	Object.freeze(message.content);
+	if (message.metadata) Object.freeze(message.metadata);
+	if (message.modelInfo) Object.freeze(message.modelInfo);
+	if (message.metrics) Object.freeze(message.metrics);
+	Object.freeze(message);
 }

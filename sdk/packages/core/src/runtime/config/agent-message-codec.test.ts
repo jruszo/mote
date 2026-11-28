@@ -1,10 +1,15 @@
-import { EMPTY_CONTENT_TEXT, type MessageWithMetadata } from "@cline/shared";
+import {
+	type AgentMessage,
+	EMPTY_CONTENT_TEXT,
+	type MessageWithMetadata,
+} from "@cline/shared";
 import { describe, expect, it } from "vitest";
 import { projectSessionMessagesForDisplay } from "../../session/display-messages";
 import {
 	agentMessageToMessageWithMetadata,
 	messagesToAgentMessages,
 	messageToAgentMessages,
+	sharedAgentMessageToMessageWithMetadata,
 } from "./agent-message-codec";
 
 describe("agent message codec", () => {
@@ -322,10 +327,8 @@ describe("agent message codec", () => {
 
 	it("keeps tool result message ids stable across restore/persist round-trips", () => {
 		// Regression: the tool-id suffix used to be re-appended on every
-		// conversion, so each agent.restore() mutated the id. Ids feed the
-		// compaction source-prefix hash, so the drift silently invalidated
-		// saved compaction state and the model kept receiving the full
-		// transcript after a successful /compact.
+		// conversion, so each agent.restore() mutated the id, and a persisted
+		// message looked changed on every resume.
 		const persisted = {
 			id: "msg_result_1",
 			role: "user" as const,
@@ -388,5 +391,28 @@ describe("agent message codec", () => {
 			"msg_mixed_tool_call_a",
 			"msg_mixed_tool_call_b",
 		]);
+	});
+});
+
+describe("sharedAgentMessageToMessageWithMetadata", () => {
+	const message: AgentMessage = {
+		id: "msg_1",
+		role: "assistant",
+		content: [{ type: "text", text: "hello" }],
+		createdAt: 1,
+		metadata: { source: "test" },
+		modelInfo: { id: "model", provider: "provider" },
+	};
+
+	it("converts each runtime message once and reuses the result", () => {
+		const first = sharedAgentMessageToMessageWithMetadata(message);
+		expect(sharedAgentMessageToMessageWithMetadata(message)).toBe(first);
+		expect(first).toEqual(agentMessageToMessageWithMetadata(message));
+	});
+
+	it("does not alias the runtime message's metadata or model info", () => {
+		const converted = sharedAgentMessageToMessageWithMetadata(message);
+		expect(converted.metadata).not.toBe(message.metadata);
+		expect(converted.modelInfo).not.toBe(message.modelInfo);
 	});
 });

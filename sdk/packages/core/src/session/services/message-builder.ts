@@ -43,6 +43,8 @@ export const DEFAULT_MAX_ASSISTANT_TOOL_MARKUP_CHARS = 12_000;
 // 64KB of reclaimable stale content buys the cache break; set to 0 for eager rewriting.
 export const DEFAULT_MIN_OUTDATED_REWRITE_BYTES = 65_536;
 const MIN_TOTAL_BUDGET_TOOL_RESULT_BYTES = 2_000;
+// Upper bound on source characters the truncation memo may key on.
+const TRUNCATION_MEMO_MAX_SOURCE_CHARS = 32 * 1024 * 1024;
 const MIN_TOTAL_BUDGET_ASSISTANT_TEXT_BYTES = 40_000;
 const REPEATED_TOOL_CALL_MARKUP_THRESHOLD = 8;
 export const MESSAGE_BUILDER_LIMIT_ENV = {
@@ -75,8 +77,9 @@ interface TruncationCandidate {
 	byteLength: number;
 	minBytes: number;
 	makeMarker: (removed: number) => string;
-	get(): string;
-	set(value: string): void;
+	messageIndex: number;
+	/** Property path from the message to the string, e.g. `["content", 2, "text"]`. */
+	path: ReadonlyArray<string | number>;
 }
 
 export interface MessageBuilderOptions {
@@ -116,11 +119,27 @@ export function getMessageBuilderOptionsFromEnv(
  */
 export class MessageBuilder {
 	private readonly recoveryNotices = new WeakSet<object>();
+	/**
+	 * Last projection of each source block and message. The projection of an
+	 * unchanged block (a truncated tool result, a recovery preview) is rebuilt
+	 * every turn as a new but equal object; reusing the previous one keeps the
+	 * provider request's identity stable from turn to turn, so identity-keyed
+	 * caches downstream (token estimates, request conversion) keep hitting.
+	 */
+	private readonly projectedBlocks = new WeakMap<ContentBlock, ContentBlock>();
+	private readonly projectedMessages = new WeakMap<Message, Message>();
+	private readonly messageTextBytes = new WeakMap<Message, number>();
 	private readonly getToolResultRecovery?: MessageBuilderOptions["getToolResultRecovery"];
 	private recoveryNoticeBytes = 0;
 	private indexedMessageCount = 0;
 	private indexedTailRef: Message | undefined;
 	private readonly toolNameByIdCache = new Map<string, string>();
+	/** See {@link MessageBuilder.truncateMiddle}. */
+	private readonly truncationMemo = new Map<
+		string,
+		{ maxChars: number; value: string }
+	>();
+	private truncationMemoChars = 0;
 	private readonly readLocatorsByToolUseIdCache = new Map<
 		string,
 		ReadLocator[]
@@ -184,6 +203,8 @@ export class MessageBuilder {
 	resetConversationState(): void {
 		this.resetIndexes();
 		this.committedOutdatedRewrites.clear();
+		this.truncationMemo.clear();
+		this.truncationMemoChars = 0;
 	}
 
 	buildForApi(messages: Message[]): Message[] {
@@ -215,13 +236,32 @@ export class MessageBuilder {
 			let changed = false;
 			const content = message.content.map((block) => {
 				const next = this.transformBlock(block, message.role);
-				if (next !== block) {
-					changed = true;
+				if (next === block) {
+					return block;
 				}
+				changed = true;
+				const previous = this.projectedBlocks.get(block);
+				if (previous && shallowEqualProjection(previous, next)) {
+					return previous;
+				}
+				this.projectedBlocks.set(block, next);
 				return next;
 			});
-
-			return changed ? { ...message, content } : message;
+			if (!changed) {
+				return message;
+			}
+			const previous = this.projectedMessages.get(message);
+			if (
+				previous &&
+				Array.isArray(previous.content) &&
+				previous.content.length === content.length &&
+				previous.content.every((block, index) => block === content[index])
+			) {
+				return previous;
+			}
+			const projected = { ...message, content };
+			this.projectedMessages.set(message, projected);
+			return projected;
 		});
 
 		const mediaLimited = this.applyMediaBudget(prepared);
@@ -599,6 +639,24 @@ export class MessageBuilder {
 				if (pendingMissingToolCalls.size > 0) {
 					pendingMissingToolCalls.clear();
 					changed = true;
+				}
+				continue;
+			}
+
+			if (
+				Array.isArray(message.content) &&
+				!message.content.some((block) => block.type === "tool_result")
+			) {
+				// No tool results to split out (the common case): same handling as
+				// the general path below, without copying the blocks.
+				flushMissing();
+				pushRepairedMessage(message);
+				if (message.role === "assistant") {
+					this.trackMissingToolCalls(
+						message,
+						existingToolResultIds,
+						pendingMissingToolCalls,
+					);
 				}
 				continue;
 			}
@@ -1194,7 +1252,36 @@ export class MessageBuilder {
 		text: string,
 		maxChars: number = this.maxToolResultChars,
 	): string {
-		return truncateMiddleByChars(text, maxChars, TRUNCATE_MARKER_DEFAULT);
+		if (text.length <= maxChars) {
+			return text;
+		}
+		// Every request re-projects the whole transcript, so each oversized
+		// result would be cut into a fresh copy on every turn. The source
+		// strings are stable across turns (the transcript keeps them), so the
+		// cut is memoized by source string and limit.
+		const cached = this.truncationMemo.get(text);
+		if (cached?.maxChars === maxChars) {
+			return cached.value;
+		}
+		const value = truncateMiddleByChars(
+			text,
+			maxChars,
+			TRUNCATE_MARKER_DEFAULT,
+		);
+		if (cached) {
+			this.truncationMemoChars -= text.length;
+		}
+		this.truncationMemo.set(text, { maxChars, value });
+		this.truncationMemoChars += text.length;
+		// Keys are usually retained by the transcript anyway; the budget only
+		// bounds what the memo could keep alive after history is dropped.
+		while (this.truncationMemoChars > TRUNCATION_MEMO_MAX_SOURCE_CHARS) {
+			const oldest = this.truncationMemo.keys().next().value;
+			if (oldest === undefined) break;
+			this.truncationMemo.delete(oldest);
+			this.truncationMemoChars -= oldest.length;
+		}
+		return value;
 	}
 
 	private truncateAssistantText(text: string): string {
@@ -1232,31 +1319,52 @@ export class MessageBuilder {
 			return messages;
 		}
 
-		const next = messages.map((message) => {
-			if (!Array.isArray(message.content)) {
-				return { ...message };
+		// Copy-on-write: only the messages and blocks that are actually cut are
+		// copied, so untouched history keeps its object identity from turn to
+		// turn and identity-keyed caches downstream (token estimates, the
+		// incremental reindex) keep hitting. Copies are made before any write,
+		// so truncation never leaks into the caller's messages.
+		const next = messages.slice();
+		const copiedMessages = new Set<number>();
+		const copiedBlocks = new Set<string>();
+		const write = (candidate: TruncationCandidate, value: string): void => {
+			const index = candidate.messageIndex;
+			if (!copiedMessages.has(index)) {
+				const original = next[index];
+				next[index] = Array.isArray(original.content)
+					? { ...original, content: [...original.content] }
+					: { ...original };
+				copiedMessages.add(index);
 			}
-			return {
-				...message,
-				content: message.content.map((block) => {
-					const cloned = cloneContentBlockForMutation(block);
-					if (
-						block.type === "tool_result" &&
-						cloned.type === "tool_result" &&
-						Array.isArray(block.content) &&
-						Array.isArray(cloned.content)
-					) {
-						block.content.forEach((entry, index) => {
-							if (this.recoveryNotices.has(entry))
-								this.recoveryNotices.add(cloned.content[index] as object);
-						});
-					}
-					return cloned;
-				}),
-			};
-		});
+			const message = next[index];
+			if (candidate.path.length === 1) {
+				(message as { content: unknown }).content = value;
+				return;
+			}
+			const content = message.content as ContentBlock[];
+			const blockIndex = candidate.path[1] as number;
+			const blockKey = `${index}:${blockIndex}`;
+			if (!copiedBlocks.has(blockKey)) {
+				const block = content[blockIndex];
+				const cloned = cloneContentBlockForMutation(block);
+				if (
+					block.type === "tool_result" &&
+					cloned.type === "tool_result" &&
+					Array.isArray(block.content) &&
+					Array.isArray(cloned.content)
+				) {
+					block.content.forEach((entry, entryIndex) => {
+						if (this.recoveryNotices.has(entry))
+							this.recoveryNotices.add(cloned.content[entryIndex] as object);
+					});
+				}
+				content[blockIndex] = cloned;
+				copiedBlocks.add(blockKey);
+			}
+			setAtPath(content[blockIndex], candidate.path.slice(2), value);
+		};
 
-		const candidates = this.collectTruncationCandidates(next);
+		const candidates = this.collectTruncationCandidates(messages);
 		const retentionFloor = Math.floor(
 			this.maxTotalTextBytes / (2 * Math.max(1, candidates.length)),
 		);
@@ -1271,12 +1379,18 @@ export class MessageBuilder {
 			}
 			const overflow = totalBytes - this.maxTotalTextBytes;
 			const targetBytes = Math.max(minBytes, currentBytes - overflow);
+			const current = getAtPath(
+				next[candidate.messageIndex],
+				candidate.path,
+			) as string;
 			const truncated = truncateMiddleToBytes(
-				candidate.get(),
+				current,
 				targetBytes,
 				candidate.makeMarker,
 			);
-			candidate.set(truncated);
+			if (truncated !== current) {
+				write(candidate, truncated);
+			}
 			totalBytes -= currentBytes - utf8ByteLength(truncated);
 		}
 
@@ -1284,37 +1398,49 @@ export class MessageBuilder {
 	}
 
 	private countMessageTextBytes(messages: Message[]): number {
+		// Most of the request is the same message objects every turn (see
+		// `projectedMessages`), so per-message counts are cached by identity.
 		let total = 0;
 		for (const message of messages) {
-			if (typeof message.content === "string") {
-				total += utf8ByteLength(message.content);
-				continue;
+			let bytes = this.messageTextBytes.get(message);
+			if (bytes === undefined) {
+				bytes = this.countSingleMessageTextBytes(message);
+				this.messageTextBytes.set(message, bytes);
 			}
-			for (const block of message.content) {
-				if (block.type === "text") {
-					total += utf8ByteLength(block.text);
-				} else if (block.type === "thinking") {
-					total += utf8ByteLength(block.thinking);
-				} else if (block.type === "file") {
+			total += bytes;
+		}
+		return total;
+	}
+
+	private countSingleMessageTextBytes(message: Message): number {
+		let total = 0;
+		if (typeof message.content === "string") {
+			return utf8ByteLength(message.content);
+		}
+		for (const block of message.content) {
+			if (block.type === "text") {
+				total += utf8ByteLength(block.text);
+			} else if (block.type === "thinking") {
+				total += utf8ByteLength(block.thinking);
+			} else if (block.type === "file") {
+				total += utf8ByteLength(block.content);
+			} else if (block.type === "tool_use") {
+				// Model-generated tool arguments ship on the wire too. Counting
+				// them keeps the budget honest; if tool results alone cannot
+				// absorb the overflow, oversized argument strings are truncated
+				// as a last resort (see collectTruncationCandidates).
+				total += countNestedStringBytes(block.input);
+			} else if (block.type === "tool_result") {
+				if (typeof block.content === "string") {
 					total += utf8ByteLength(block.content);
-				} else if (block.type === "tool_use") {
-					// Model-generated tool arguments ship on the wire too. Counting
-					// them keeps the budget honest; if tool results alone cannot
-					// absorb the overflow, oversized argument strings are truncated
-					// as a last resort (see collectTruncationCandidates).
-					total += countNestedStringBytes(block.input);
-				} else if (block.type === "tool_result") {
-					if (typeof block.content === "string") {
-						total += utf8ByteLength(block.content);
-					} else {
-						for (const entry of block.content) {
-							if (entry.type === "text") {
-								total += utf8ByteLength(entry.text);
-							} else if (entry.type === "file") {
-								total += utf8ByteLength(entry.content);
-							} else if (isStructuredToolResultEntry(entry)) {
-								total += countNestedStringBytes(entry);
-							}
+				} else {
+					for (const entry of block.content) {
+						if (entry.type === "text") {
+							total += utf8ByteLength(entry.text);
+						} else if (entry.type === "file") {
+							total += utf8ByteLength(entry.content);
+						} else if (isStructuredToolResultEntry(entry)) {
+							total += countNestedStringBytes(entry);
 						}
 					}
 				}
@@ -1328,82 +1454,102 @@ export class MessageBuilder {
 	): TruncationCandidate[] {
 		const resultCandidates: TruncationCandidate[] = [];
 		const inputCandidates: TruncationCandidate[] = [];
-		for (const message of messages) {
+		const push = (
+			candidates: TruncationCandidate[],
+			text: string,
+			minBytes: number,
+			makeMarker: (removed: number) => string,
+			messageIndex: number,
+			path: ReadonlyArray<string | number>,
+		): void => {
+			candidates.push({
+				byteLength: utf8ByteLength(text),
+				minBytes,
+				makeMarker,
+				messageIndex,
+				path,
+			});
+		};
+		messages.forEach((message, i) => {
 			if (message.role === "assistant" && typeof message.content === "string") {
-				resultCandidates.push({
-					byteLength: utf8ByteLength(message.content),
-					minBytes: MIN_TOTAL_BUDGET_ASSISTANT_TEXT_BYTES,
-					makeMarker: TRUNCATE_ASSISTANT_TEXT_BUDGET_MARKER,
-					get: () => message.content as string,
-					set: (value) => {
-						message.content = value;
-					},
-				});
-				continue;
+				push(
+					resultCandidates,
+					message.content,
+					MIN_TOTAL_BUDGET_ASSISTANT_TEXT_BYTES,
+					TRUNCATE_ASSISTANT_TEXT_BUDGET_MARKER,
+					i,
+					["content"],
+				);
+				return;
 			}
 			if (!Array.isArray(message.content)) {
-				continue;
+				return;
 			}
-			for (const block of message.content) {
+			message.content.forEach((block, j) => {
 				if (block.type === "tool_use") {
-					collectNestedStringCandidates(block.input, inputCandidates);
-					continue;
+					collectNestedStringCandidates(block.input, inputCandidates, i, [
+						"content",
+						j,
+						"input",
+					]);
+					return;
 				}
 				if (message.role === "assistant" && block.type === "text") {
-					resultCandidates.push({
-						byteLength: utf8ByteLength(block.text),
-						minBytes: MIN_TOTAL_BUDGET_ASSISTANT_TEXT_BYTES,
-						makeMarker: TRUNCATE_ASSISTANT_TEXT_BUDGET_MARKER,
-						get: () => block.text,
-						set: (value) => {
-							block.text = value;
-						},
-					});
-					continue;
+					push(
+						resultCandidates,
+						block.text,
+						MIN_TOTAL_BUDGET_ASSISTANT_TEXT_BYTES,
+						TRUNCATE_ASSISTANT_TEXT_BUDGET_MARKER,
+						i,
+						["content", j, "text"],
+					);
+					return;
 				}
 				if (block.type !== "tool_result") {
-					continue;
+					return;
 				}
 				if (typeof block.content === "string") {
-					resultCandidates.push({
-						byteLength: utf8ByteLength(block.content),
-						minBytes: MIN_TOTAL_BUDGET_TOOL_RESULT_BYTES,
-						makeMarker: TRUNCATE_MARKER_BUDGET,
-						get: () => block.content as string,
-						set: (value) => {
-							block.content = value;
-						},
-					});
-					continue;
+					push(
+						resultCandidates,
+						block.content,
+						MIN_TOTAL_BUDGET_TOOL_RESULT_BYTES,
+						TRUNCATE_MARKER_BUDGET,
+						i,
+						["content", j, "content"],
+					);
+					return;
 				}
-				for (const entry of block.content) {
-					if (this.recoveryNotices.has(entry)) continue;
+				block.content.forEach((entry, k) => {
+					if (this.recoveryNotices.has(entry)) return;
 					if (entry.type === "text") {
-						resultCandidates.push({
-							byteLength: utf8ByteLength(entry.text),
-							minBytes: MIN_TOTAL_BUDGET_TOOL_RESULT_BYTES,
-							makeMarker: TRUNCATE_MARKER_BUDGET,
-							get: () => entry.text,
-							set: (value) => {
-								entry.text = value;
-							},
-						});
+						push(
+							resultCandidates,
+							entry.text,
+							MIN_TOTAL_BUDGET_TOOL_RESULT_BYTES,
+							TRUNCATE_MARKER_BUDGET,
+							i,
+							["content", j, "content", k, "text"],
+						);
 					} else if (entry.type === "file") {
-						resultCandidates.push({
-							byteLength: utf8ByteLength(entry.content),
-							minBytes: MIN_TOTAL_BUDGET_TOOL_RESULT_BYTES,
-							makeMarker: TRUNCATE_MARKER_BUDGET,
-							get: () => entry.content,
-							set: (value) => {
-								entry.content = value;
-							},
-						});
+						push(
+							resultCandidates,
+							entry.content,
+							MIN_TOTAL_BUDGET_TOOL_RESULT_BYTES,
+							TRUNCATE_MARKER_BUDGET,
+							i,
+							["content", j, "content", k, "content"],
+						);
 					} else if (isStructuredToolResultEntry(entry)) {
-						collectNestedStringCandidates(entry, resultCandidates);
+						collectNestedStringCandidates(entry, resultCandidates, i, [
+							"content",
+							j,
+							"content",
+							k,
+						]);
 					}
-				}
-			}
-		}
+				});
+			});
+		});
 		// Tool results and assistant text truncate first; model-generated
 		// tool_use arguments are a last resort because some providers
 		// revalidate or replay them. All three being candidates keeps the
@@ -1640,6 +1786,24 @@ function truncateMiddleByChars(
 	return `${start}${marker}${end}`;
 }
 
+/**
+ * Budget truncation cuts the same oversized strings to the same targets on
+ * every turn once the history exceeds the request budget. Results are
+ * memoized by source string, target and marker, so each turn reuses the
+ * previous turn's string instead of searching for the cut again. Bounded by
+ * total source characters, oldest first.
+ */
+const BYTE_TRUNCATION_MEMO_MAX_CHARS = 16 * 1024 * 1024;
+const byteTruncationMemo = new Map<
+	string,
+	{
+		maxBytes: number;
+		makeMarker: (removed: number) => string;
+		value: string;
+	}
+>();
+let byteTruncationMemoChars = 0;
+
 function truncateMiddleToBytes(
 	text: string,
 	maxBytes: number,
@@ -1648,15 +1812,50 @@ function truncateMiddleToBytes(
 	if (utf8ByteLength(text) <= maxBytes) {
 		return text;
 	}
-	// Binary search the largest char-length whose UTF-8 byte length fits.
+	const memo = byteTruncationMemo.get(text);
+	if (memo && memo.maxBytes === maxBytes && memo.makeMarker === makeMarker) {
+		return memo.value;
+	}
+	const value = searchMiddleTruncationToBytes(text, maxBytes, makeMarker);
+	if (!memo) {
+		byteTruncationMemoChars += text.length;
+	}
+	byteTruncationMemo.set(text, { maxBytes, makeMarker, value });
+	while (byteTruncationMemoChars > BYTE_TRUNCATION_MEMO_MAX_CHARS) {
+		const oldest = byteTruncationMemo.keys().next();
+		if (oldest.done) break;
+		byteTruncationMemo.delete(oldest.value);
+		byteTruncationMemoChars -= oldest.value.length;
+	}
+	return value;
+}
+
+function searchMiddleTruncationToBytes(
+	text: string,
+	maxBytes: number,
+	makeMarker: (removed: number) => string,
+): string {
+	// A cut with a budget of `m` chars is at least `m - 1` chars long (the
+	// halves round down), and every char is at least one UTF-8 byte, so no
+	// budget above `maxBytes + 1` can fit. Try the two widest budgets first:
+	// for single-byte text (the common case) one of them is the answer, which
+	// is the same answer the full search below would find.
 	let low = 0;
-	let high = text.length;
+	let high = Math.min(text.length, maxBytes + 1);
+	for (let attempt = 0; attempt < 2 && high >= low; attempt++) {
+		const candidate = truncateMiddleByChars(text, high, makeMarker);
+		if (Buffer.byteLength(candidate, "utf8") <= maxBytes) {
+			return candidate;
+		}
+		high -= 1;
+	}
+	// Binary search the largest char-length whose UTF-8 byte length fits.
 	// Even the truncation marker may exceed the remaining byte budget.
 	let best = "";
 	while (low <= high) {
 		const mid = (low + high) >>> 1;
 		const candidate = truncateMiddleByChars(text, mid, makeMarker);
-		if (utf8ByteLength(candidate) <= maxBytes) {
+		if (Buffer.byteLength(candidate, "utf8") <= maxBytes) {
 			best = candidate;
 			low = mid + 1;
 		} else {
@@ -1754,23 +1953,25 @@ function countNestedStringBytes(value: unknown): number {
 function collectNestedStringCandidates(
 	container: unknown,
 	candidates: TruncationCandidate[],
+	messageIndex: number,
+	path: ReadonlyArray<string | number>,
 ): void {
+	const visit = (item: unknown, key: string | number): void => {
+		const itemPath = [...path, key];
+		if (typeof item === "string") {
+			candidates.push({
+				byteLength: utf8ByteLength(item),
+				minBytes: MIN_TOTAL_BUDGET_TOOL_RESULT_BYTES,
+				makeMarker: TRUNCATE_MARKER_BUDGET,
+				messageIndex,
+				path: itemPath,
+			});
+		} else {
+			collectNestedStringCandidates(item, candidates, messageIndex, itemPath);
+		}
+	};
 	if (Array.isArray(container)) {
-		container.forEach((item, index) => {
-			if (typeof item === "string") {
-				candidates.push({
-					byteLength: utf8ByteLength(item),
-					minBytes: MIN_TOTAL_BUDGET_TOOL_RESULT_BYTES,
-					makeMarker: TRUNCATE_MARKER_BUDGET,
-					get: () => container[index] as string,
-					set: (value) => {
-						container[index] = value;
-					},
-				});
-			} else {
-				collectNestedStringCandidates(item, candidates);
-			}
-		});
+		container.forEach((item, index) => visit(item, index));
 		return;
 	}
 	if (container !== null && typeof container === "object") {
@@ -1779,22 +1980,77 @@ function collectNestedStringCandidates(
 		}
 		const record = container as Record<string, unknown>;
 		for (const key of Object.keys(record)) {
-			const item = record[key];
-			if (typeof item === "string") {
-				candidates.push({
-					byteLength: utf8ByteLength(item),
-					minBytes: MIN_TOTAL_BUDGET_TOOL_RESULT_BYTES,
-					makeMarker: TRUNCATE_MARKER_BUDGET,
-					get: () => record[key] as string,
-					set: (value) => {
-						record[key] = value;
-					},
-				});
-			} else {
-				collectNestedStringCandidates(item, candidates);
-			}
+			visit(record[key], key);
 		}
 	}
+}
+
+/**
+ * Two projections of the same block are interchangeable when their fields
+ * are identical, comparing a `content` array entry by entry (entries equal
+ * by identity or by identical fields). Recovery notices stay registered in
+ * `recoveryNotices` across builds, so reusing an earlier one is safe.
+ */
+function shallowEqualProjection(a: ContentBlock, b: ContentBlock): boolean {
+	const left = a as unknown as Record<string, unknown>;
+	const right = b as unknown as Record<string, unknown>;
+	const keys = Object.keys(left);
+	if (keys.length !== Object.keys(right).length) return false;
+	return keys.every((key) => {
+		const x = left[key];
+		const y = right[key];
+		if (x === y) return true;
+		if (key !== "content" || !Array.isArray(x) || !Array.isArray(y)) {
+			return false;
+		}
+		return (
+			x.length === y.length &&
+			x.every((entry, index) => {
+				const other = y[index];
+				if (entry === other) return true;
+				if (
+					typeof entry !== "object" ||
+					typeof other !== "object" ||
+					!entry ||
+					!other
+				) {
+					return false;
+				}
+				const entryKeys = Object.keys(entry);
+				return (
+					entryKeys.length === Object.keys(other).length &&
+					entryKeys.every(
+						(entryKey) =>
+							(entry as Record<string, unknown>)[entryKey] ===
+							(other as Record<string, unknown>)[entryKey],
+					)
+				);
+			})
+		);
+	});
+}
+
+function getAtPath(
+	root: unknown,
+	path: ReadonlyArray<string | number>,
+): unknown {
+	let node = root;
+	for (const key of path) {
+		node = (node as Record<string | number, unknown>)[key];
+	}
+	return node;
+}
+
+function setAtPath(
+	root: unknown,
+	path: ReadonlyArray<string | number>,
+	value: unknown,
+): void {
+	let node = root as Record<string | number, unknown>;
+	for (let i = 0; i < path.length - 1; i++) {
+		node = node[path[i]] as Record<string | number, unknown>;
+	}
+	node[path[path.length - 1]] = value;
 }
 
 function deepCloneJsonLike(value: unknown): unknown {

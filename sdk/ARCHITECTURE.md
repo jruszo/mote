@@ -600,21 +600,21 @@ Context compaction is owned by `core`.
 - `@cline/agents` owns the generic turn-preparation seam:
   - run normal lifecycle hooks
   - allow hosts to project message history or system prompt before the provider call
-  - keep its canonical runtime transcript append-only when a projection is returned
+  - keep its runtime transcript append-only when a projection is returned, unless the result sets `replaceTranscript` (compaction): then the returned messages become the transcript
 - `@cline/core` owns compaction policy:
   - inject a prepare-turn pipeline for root sessions
   - choose between built-in strategies through a registry map
-  - persist the latest compacted working context as a session compaction artifact
+  - make each compaction the session transcript (`replaceTranscript`) and record it in the transcript file (`onTranscriptCompacted`)
   - keep compaction logic out of the low-level agent message builder
 
 Design implications:
 
 - compaction is a context-pipeline concern owned by `core`
 - automatic compaction requires a positive input limit or context window from model metadata (catalog or caller configuration); unknown custom-model limits do not trigger compaction or status notices based on a guessed window. Manual compaction and provider-confirmed overflow recovery remain available with a default working budget.
-- canonical session history lives in the session messages artifact at full fidelity; compaction state lives separately in `${sessionId}.compaction.json`
-- resume loads the canonical transcript for history/debugging and, when present, reuses the latest compaction state only after validating a hash of the canonical prefix covered by that state; valid state is projected by appending canonical messages written after the compaction boundary
-- sessions that were already persisted with compacted messages before this model are best-effort only because the omitted original transcript is not recoverable from the compacted artifact
-- a session imported from another coding agent (`metadata.importedFrom`) that is resumed without compaction state summarizes its whole foreign transcript on the first turn, regardless of the auto-compaction setting; the summary persists as normal compaction state, so the model never replays the source agent's tool calls while the canonical transcript stays intact
+- a session holds only its active context in memory: what the next request is built from. After a compaction that is the compacted context plus what followed it; the replaced history lives only in the transcript file (see `docs/windowed-transcript.md`)
+- the transcript file (`<id>.messages.jsonl`) keeps the full history. A compaction appends a `compaction` record followed by the compacted messages; reading the file in the `history` view skips those carried copies (what UIs, export and search show), and the `active` view returns the messages after the last `compaction` record (what resume, fork and restart seed a session with)
+- manual `/compact` compacts the current active context and applies it with `applySessionCompaction`; it never re-reads the whole history
+- a session imported from another coding agent (`metadata.importedFrom`) summarizes its whole foreign transcript on its first resumed turn, regardless of the auto-compaction setting; the summary is recorded like any compaction, so later resumes start from it and the model never replays the source agent's tool calls, while the transcript file keeps the original history
 - `agents` stays focused on the stateless loop and provider/tool orchestration
 - delegated/subagent flows should inherit compaction behavior through core session config, not through a separate agent-level compaction hook surface
 

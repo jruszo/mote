@@ -85,9 +85,9 @@ export function messageToAgentMessages(
 	// A message that is already a single tool result needs no id
 	// disambiguation — the suffix only distinguishes the parts of a split
 	// message. Keeping the id verbatim makes restore/persist round-trips
-	// byte-stable; ids feed the compaction source-prefix hash, and a
-	// re-suffixed id silently invalidates saved compaction state (and grows
-	// without bound across restores).
+	// byte-stable: the transcript writer compares persisted records on
+	// resume, and a re-suffixed id would make an unchanged message look
+	// changed (and grow without bound across restores).
 	const isPureToolResult =
 		blocks.length === 1 && blocks[0].type === "tool_result";
 
@@ -141,6 +141,32 @@ export function agentMessagesToMessagesWithMetadata(
 	messages: readonly AgentMessage[],
 ): MessageWithMetadata[] {
 	return messages.map(agentMessageToMessageWithMetadata);
+}
+
+const sharedStoredMessages = new WeakMap<AgentMessage, MessageWithMetadata>();
+
+/**
+ * `agentMessageToMessageWithMetadata` for messages owned by an agent runtime
+ * (see `readSnapshotMessagesShared`). Runtime messages are never mutated once
+ * they enter the transcript, so each one is converted once and the result is
+ * reused for every later sync of the conversation. Callers must treat the
+ * result as read-only. `metadata` and `modelInfo` are copied so the result
+ * does not alias the runtime's own objects.
+ */
+export function sharedAgentMessageToMessageWithMetadata(
+	message: AgentMessage,
+): MessageWithMetadata {
+	let converted = sharedStoredMessages.get(message);
+	if (!converted) {
+		const base = agentMessageToMessageWithMetadata(message);
+		converted = {
+			...base,
+			metadata: base.metadata ? { ...base.metadata } : undefined,
+			modelInfo: base.modelInfo ? { ...base.modelInfo } : undefined,
+		};
+		sharedStoredMessages.set(message, converted);
+	}
+	return converted;
 }
 
 export function agentMessagesToMessages(

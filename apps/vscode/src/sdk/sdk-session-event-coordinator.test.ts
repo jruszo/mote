@@ -36,6 +36,56 @@ describe("SdkSessionEventCoordinator", () => {
 		expect(options.postStateToWebview).toHaveBeenCalledOnce()
 	})
 
+	it("streams partial-only updates without rebuilding the full state", async () => {
+		const message: ClineMessage = { ts: 1, type: "say", say: "text", text: "hel", partial: true }
+		const { coordinator, options, event } = makeCoordinator({
+			translation: {
+				messages: [message],
+				sessionEnded: false,
+				turnComplete: false,
+			},
+		})
+
+		coordinator.handleSessionEvent(event)
+		await Promise.resolve()
+
+		expect(options.messages.appendAndEmit).toHaveBeenCalledWith([message], event)
+		expect(options.postStateToWebview).not.toHaveBeenCalled()
+	})
+
+	it("posts state when a partial update arrives with a finished message", async () => {
+		const partial: ClineMessage = { ts: 1, type: "say", say: "text", text: "hel", partial: true }
+		const finished: ClineMessage = { ts: 2, type: "say", say: "text", text: "done", partial: false }
+		const { coordinator, options, event } = makeCoordinator({
+			translation: {
+				messages: [partial, finished],
+				sessionEnded: false,
+				turnComplete: false,
+			},
+		})
+
+		coordinator.handleSessionEvent(event)
+		await Promise.resolve()
+
+		expect(options.postStateToWebview).toHaveBeenCalledOnce()
+	})
+
+	it("posts state at turn end even when the last update is partial", async () => {
+		const message: ClineMessage = { ts: 1, type: "say", say: "text", text: "hel", partial: true }
+		const { coordinator, options, event } = makeCoordinator({
+			translation: {
+				messages: [message],
+				sessionEnded: false,
+				turnComplete: true,
+			},
+		})
+
+		coordinator.handleSessionEvent(event)
+		await Promise.resolve()
+
+		expect(options.postStateToWebview).toHaveBeenCalledOnce()
+	})
+
 	it("filters late completion messages after cancellation", async () => {
 		const { coordinator, options, event } = makeCoordinator({
 			activeSession: makeActiveSession({ isRunning: false }),

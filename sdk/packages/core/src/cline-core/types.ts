@@ -231,7 +231,7 @@ export interface ClineCoreOptions {
 	 */
 	toolPolicies?: AgentConfig["toolPolicies"];
 	/**
-	 * Optional hook invoked after `messages.json` is persisted to disk.
+	 * Optional hook invoked after the session transcript (`<id>.messages.jsonl`) is persisted to disk.
 	 * Consumers can use this to mirror session transcripts into remote storage.
 	 */
 	messagesArtifactUploader?: SessionMessagesArtifactUploader;

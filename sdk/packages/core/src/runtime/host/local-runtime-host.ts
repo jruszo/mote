@@ -6,18 +6,20 @@ import {
 	type AgentConfig,
 	type AgentEvent,
 	type AgentResult,
+	type AgentTranscriptCompaction,
 	type BasicLogger,
 	captureSdkError,
 	createSessionId,
 	type ITelemetryService,
 	isLikelyAuthError,
+	isMessagesFileName,
+	messagesFileStem,
 	normalizeUserInput,
 } from "@cline/shared";
-import { setHomeDirIfUnset } from "@cline/shared/storage";
+import { messagesFilePath, setHomeDirIfUnset } from "@cline/shared/storage";
 import { isOAuthProvider } from "../../auth/provider-auth-registry";
 import type { ConnectorsRequest } from "../../extensions/composio/composio-meta-tools";
 import {
-	createCompactionStateAwarePrepareTurn,
 	createContextCompactionPrepareTurn,
 	createImportedHistoryCompactionPrepareTurn,
 } from "../../extensions/context/compaction";
@@ -91,10 +93,6 @@ import {
 	withSessionHistoryOriginMetadata,
 } from "../../session/history-origin";
 import {
-	projectSessionCompactionState,
-	type SessionCompactionState,
-} from "../../session/models/session-compaction";
-import {
 	type SessionManifest,
 	SessionManifestSchema,
 } from "../../session/models/session-manifest";
@@ -151,6 +149,7 @@ import { loadUserFileContent } from "./local/user-files";
 import type {
 	ListSessionsOptions,
 	PendingPromptsServiceApi,
+	ReadSessionMessagesOptions,
 	ResolvedStartSessionInput,
 	RestoreSessionInput,
 	RestoreSessionResult,
@@ -158,6 +157,7 @@ import type {
 	RuntimeHostSubscribeOptions,
 	SendSessionInput,
 	SessionAccumulatedUsage,
+	SessionCompactionInput,
 	SessionConnectionUpdate,
 	SessionUsageSummary,
 	StartSessionInput,
@@ -168,6 +168,8 @@ import {
 	cloneAccumulatedUsage,
 	RuntimeHostEventBus,
 	readPersistedMessagesFile,
+	readPersistedTranscript,
+	readPersistedTranscriptViews,
 	replaySubagentHookEvent,
 } from "./runtime-host-support";
 
@@ -246,19 +248,6 @@ function maxAccumulatedUsage(
 		cacheWriteTokens: Math.max(left.cacheWriteTokens, right.cacheWriteTokens),
 		totalCost: Math.max(left.totalCost, right.totalCost),
 	};
-}
-
-function isIncomingCompactionStateStale(
-	incoming: SessionCompactionState,
-	current: SessionCompactionState | undefined,
-): boolean {
-	if (!current) {
-		return false;
-	}
-	if (incoming.source_message_count !== current.source_message_count) {
-		return incoming.source_message_count < current.source_message_count;
-	}
-	return Date.parse(incoming.updated_at) < Date.parse(current.updated_at);
 }
 
 export interface LocalRuntimeHostOptions {
@@ -592,7 +581,7 @@ export class LocalRuntimeHost implements RuntimeHost {
 		}
 
 		const sessionDir = join(sessionsDir, sessionId);
-		const messagesPath = join(sessionDir, `${sessionId}.messages.json`);
+		const messagesPath = messagesFilePath(sessionDir, sessionId);
 		const manifestPath = join(sessionDir, `${sessionId}.json`);
 		const workspacePath = resolveWorkspacePath(input.config);
 
@@ -624,7 +613,6 @@ export class LocalRuntimeHost implements RuntimeHost {
 			messages_path: messagesPath,
 		});
 		let resumedArtifacts: RootSessionArtifacts | undefined;
-		let resumedCompactionState: SessionCompactionState | undefined;
 		const isReadOnlyResumeStart =
 			wasSessionIdRequested &&
 			initialMessages.length > 0 &&
@@ -641,14 +629,8 @@ export class LocalRuntimeHost implements RuntimeHost {
 				resumedArtifacts = {
 					manifestPath,
 					messagesPath: existingManifest.messages_path || messagesPath,
-					compactionPath: existingManifest.compaction_path,
 					manifest: existingManifest,
 				};
-				resumedCompactionState =
-					await this.invokeOptionalValue<SessionCompactionState>(
-						"readSessionCompactionState",
-						sessionId,
-					);
 			}
 		}
 		const initialAggregateUsage = await this.seedAggregateUsageFromArtifacts({
@@ -838,96 +820,60 @@ export class LocalRuntimeHost implements RuntimeHost {
 
 		const tools = [...runtime.tools, ...(configWithProvider.extraTools ?? [])];
 		const extensions = runtime.extensions ?? bootstrap.extensions;
-		const explicitInitialCompactionState = startInput.initialCompactionState;
 		let activeSessionRef: ActiveSession | undefined;
-		const rawInitialCompactionState =
-			explicitInitialCompactionState ?? resumedCompactionState;
 		const autoCompact = createContextCompactionPrepareTurn(configWithProvider);
 		// Resuming an imported session summarizes the foreign transcript before
-		// the model sees it. The summary persists to the compaction sidecar and
-		// the policy stands down once that sidecar projects, so it applies once
-		// per session and again only if the sidecar has gone stale.
+		// the model sees it. The summary replaces the transcript like any
+		// compaction, so a later resume starts from it and the policy stands
+		// down (it only runs while the context has no compaction summary).
 		const importedFrom = isReadOnlyResumeStart
 			? readImportedFromMetadata(manifest.metadata)
 			: undefined;
-		const compact = importedFrom
+		const prepareTurn = importedFrom
 			? createImportedHistoryCompactionPrepareTurn({
 					config: configWithProvider,
 					importedFrom: importedFrom.tool,
 					next: autoCompact,
 				})
 			: autoCompact;
-		// A compaction sidecar must keep projecting into the working context even
-		// when auto-compaction is disabled (`compact` undefined): manual /compact
-		// persists a sidecar and promises the next turn will use it. The
-		// state-aware prepareTurn handles `compact: undefined` by projecting the
-		// existing state without re-compacting, and no-ops when no state exists.
-		const initialCompactionState = rawInitialCompactionState
-			? {
-					...rawInitialCompactionState,
-					conversation_id:
-						rawInitialCompactionState.conversation_id?.trim() || sessionId,
-				}
-			: undefined;
-		const prepareTurn = createCompactionStateAwarePrepareTurn({
-			compact,
-			getState: () => activeSessionRef?.compactionState,
-			prepareApiMessages: (messages) => {
-				const agent = activeSessionRef?.agent;
-				if (!agent) {
-					throw new Error(
-						"Compaction prepareTurn ran before the session runtime was created",
-					);
-				}
-				return agent.prepareProviderMessagesForApi(messages);
-			},
-			saveState: async (state, sourceMessages) => {
-				const activeSession = activeSessionRef;
-				if (!activeSession) return;
-				const stateForSession = {
-					...state,
-					conversation_id: activeSession.sessionId,
-				};
-				try {
-					// Validate against the exact messages the state's hash was
-					// computed from. Mid-turn, `agent.getMessages()` (the
-					// conversation store) can legally differ from the runtime's
-					// working transcript, so validating against the store would
-					// spuriously reject the write.
-					const result = await this.persistActiveSessionCompactionState(
-						activeSession,
-						stateForSession,
-						sourceMessages,
-					);
-					if (!result.updated) {
-						configWithProvider.logger?.debug?.(
-							"Skipped stale session compaction state",
-							{
-								sessionId: activeSession.sessionId,
-								sourceMessageCount: stateForSession.source_message_count,
-							},
-						);
-					}
-				} catch (error) {
-					configWithProvider.logger?.error?.(
-						"Failed to persist session compaction state",
-						{ sessionId: activeSession.sessionId, error },
-					);
-					captureSdkError(configWithProvider.telemetry, {
-						component: "core",
-						operation: "session.persist_compaction_state",
-						severity: "warn",
-						handled: true,
-						error,
-						context: {
-							sessionId: activeSession.sessionId,
-							providerId: configWithProvider.providerId,
-							modelId: configWithProvider.modelId,
-						},
-					});
-				}
-			},
-		});
+		// A compaction replaces the transcript (see `replaceTranscript`). Record
+		// the cut before the model call: the transcript file keeps the replaced
+		// messages as history, and the session holds only the compacted context.
+		const onTranscriptCompacted = async (
+			compaction: AgentTranscriptCompaction,
+		): Promise<void> => {
+			const activeSession = activeSessionRef;
+			if (!activeSession) return;
+			try {
+				await this.ensureSessionPersisted(activeSession);
+				await this.invoke<void>(
+					"persistSessionCompaction",
+					activeSession.sessionId,
+					{
+						...compaction,
+						reason: importedFrom ? "imported" : "auto",
+					},
+				);
+				activeSession.persistedMessages = compaction.compacted;
+			} catch (error) {
+				configWithProvider.logger?.error?.(
+					"Failed to persist session compaction",
+					{ sessionId: activeSession.sessionId, error },
+				);
+				captureSdkError(configWithProvider.telemetry, {
+					component: "core",
+					operation: "session.persist_compaction",
+					severity: "warn",
+					handled: true,
+					error,
+					context: {
+						sessionId: activeSession.sessionId,
+						providerId: configWithProvider.providerId,
+						modelId: configWithProvider.modelId,
+					},
+				});
+			}
+		};
 
 		const agentConfig = {
 			distinctId: this.distinctId,
@@ -950,6 +896,7 @@ export class LocalRuntimeHost implements RuntimeHost {
 			maxIterations: configWithProvider.maxIterations,
 			execution: configWithProvider.execution,
 			prepareTurn,
+			onTranscriptCompacted,
 			tools,
 			modelTools: runtime.modelTools,
 			hooks: bootstrap.hooks,
@@ -1096,7 +1043,6 @@ export class LocalRuntimeHost implements RuntimeHost {
 			aborting: false,
 			interactive: input.interactive === true,
 			persistedMessages: initialMessages,
-			compactionState: initialCompactionState,
 			activeTeamRunIds: new Set<string>(),
 			pendingTeamRunUpdates: [],
 			teamRunWaiters: [],
@@ -1109,24 +1055,6 @@ export class LocalRuntimeHost implements RuntimeHost {
 			lastInteractiveTurnFinishReason: undefined,
 		};
 		activeSessionRef = active;
-		if (
-			active.compactionState &&
-			!this.isCompactionStateForSession(
-				active.sessionId,
-				active.compactionState,
-				active,
-			)
-		) {
-			active.config.logger?.log?.(
-				"Ignoring session compaction state for a different conversation",
-				{
-					severity: "warn",
-					sessionId: active.sessionId,
-					conversationId: active.compactionState.conversation_id,
-				},
-			);
-			active.compactionState = undefined;
-		}
 		this.sessions.set(sessionId, active);
 		const held = heldSessionEvents ?? [];
 		heldSessionEvents = null;
@@ -1594,208 +1522,49 @@ export class LocalRuntimeHost implements RuntimeHost {
 		return { updated };
 	}
 
-	async updateSessionCompactionState(
+	/**
+	 * Replace a session's active context with `messages`, a compaction of it
+	 * (manual `/compact`). The transcript keeps the current context as
+	 * history; a resident session continues from the compacted context. Not
+	 * applied while a turn is running.
+	 */
+	async applySessionCompaction(
 		sessionId: string,
-		state: SessionCompactionState,
+		input: SessionCompactionInput,
 	): Promise<{ updated: boolean }> {
 		const target = sessionId.trim();
 		if (!target) return { updated: false };
 		const activeSession = this.sessions.get(target);
-		const sessionRecord = activeSession
-			? undefined
-			: await this.getSession(target);
-		const existing = activeSession ?? sessionRecord;
-		if (!existing) return { updated: false };
 		if (activeSession) {
-			const persistedMessages = await this.readSessionMessages(target);
-			const hasPersistedSource =
-				state.source_message_count > 0 &&
-				persistedMessages.length >= state.source_message_count;
-			const validationMessages = hasPersistedSource
-				? persistedMessages
-				: undefined;
-			if (hasPersistedSource) {
-				if (
-					!(await this.canPersistCompactionState(
-						target,
-						state,
-						activeSession,
-						undefined,
-						persistedMessages,
-					))
-				) {
-					return { updated: false };
-				}
-				activeSession.agent.restore(persistedMessages);
-			}
-			return await this.persistActiveSessionCompactionState(
-				activeSession,
-				state,
-				validationMessages,
-			);
-		}
-		if (
-			!(await this.canPersistCompactionState(
-				target,
-				state,
-				undefined,
-				sessionRecord,
-			))
-		) {
-			return { updated: false };
-		}
-		const current = await this.invokeOptionalValue<SessionCompactionState>(
-			"readSessionCompactionState",
-			target,
-		);
-		if (isIncomingCompactionStateStale(state, current)) {
-			return { updated: false };
-		}
-		await this.invoke<void>("persistSessionCompactionState", target, state);
-		return { updated: true };
-	}
-
-	async readSessionCompactionState(
-		sessionId: string,
-	): Promise<SessionCompactionState | undefined> {
-		const target = sessionId.trim();
-		if (!target) return undefined;
-		const activeSession = this.sessions.get(target);
-		if (activeSession) {
-			for (;;) {
-				const pendingWrite = activeSession.compactionStateWriteQueue;
-				if (!pendingWrite) {
-					return activeSession.compactionState;
-				}
-				await pendingWrite.catch(() => undefined);
-			}
-		}
-		return await this.invokeOptionalValue<SessionCompactionState>(
-			"readSessionCompactionState",
-			target,
-		);
-	}
-
-	private isCompactionStateForSession(
-		sessionId: string,
-		state: SessionCompactionState,
-		activeSession?: ActiveSession,
-		sessionRecord?: SessionRecord,
-	): boolean {
-		const conversationId = state.conversation_id?.trim();
-		if (!conversationId) {
-			return true;
-		}
-		if (conversationId === sessionId) {
-			return true;
-		}
-		const expectedConversationId =
-			activeSession?.agent.getConversationId()?.trim() ||
-			sessionRecord?.conversationId?.trim();
-		return expectedConversationId
-			? conversationId === expectedConversationId
-			: false;
-	}
-
-	private async canPersistCompactionState(
-		sessionId: string,
-		state: SessionCompactionState,
-		activeSession?: ActiveSession,
-		sessionRecord?: SessionRecord,
-		sourceMessages?: readonly LlmsProviders.Message[],
-	): Promise<boolean> {
-		if (!state.conversation_id?.trim()) {
-			return false;
-		}
-		if (
-			!this.isCompactionStateForSession(
-				sessionId,
-				state,
-				activeSession,
-				sessionRecord,
-			)
-		) {
-			return false;
-		}
-		const messagesForProjection =
-			sourceMessages ??
-			activeSession?.agent.getMessages() ??
-			(await this.readSessionMessages(sessionId));
-		return (
-			projectSessionCompactionState(state, messagesForProjection) !== undefined
-		);
-	}
-
-	private async persistActiveSessionCompactionState(
-		session: ActiveSession,
-		state: SessionCompactionState,
-		sourceMessages?: readonly LlmsProviders.Message[],
-	): Promise<{ updated: boolean }> {
-		if (
-			!(await this.canPersistCompactionState(
-				session.sessionId,
-				state,
-				session,
-				undefined,
-				sourceMessages,
-			))
-		) {
-			return { updated: false };
-		}
-		return await this.enqueueCompactionStateWrite(session, async () => {
-			const currentState = session.compactionState;
-			const currentStateStillProjects =
-				currentState !== undefined &&
-				projectSessionCompactionState(
-					currentState,
-					sourceMessages ?? session.agent.getMessages(),
-				) !== undefined;
-			// The count-based stale guard exists to stop an old write from
-			// clobbering a newer one, which only makes sense while the stored
-			// state is still valid. An unprojectable state (e.g. invalidated by
-			// message-identity churn on resume, or a hash-format change) must
-			// not permanently block its replacement, so fall back to comparing
-			// timestamps and let the newer state win.
-			if (
-				currentState &&
-				(currentStateStillProjects
-					? isIncomingCompactionStateStale(state, currentState)
-					: Date.parse(state.updated_at) < Date.parse(currentState.updated_at))
-			) {
-				return { updated: false };
-			}
-			await this.invoke<void>(
-				"persistSessionCompactionState",
-				session.sessionId,
-				state,
-			);
-			session.compactionState = state;
+			if (!activeSession.agent.canStartRun()) return { updated: false };
+			await this.ensureSessionPersisted(activeSession);
+			await this.invoke<void>("persistSessionCompaction", target, {
+				messages: activeSession.agent.getMessages(),
+				compacted: input.messages,
+				systemPrompt: input.systemPrompt ?? activeSession.config.systemPrompt,
+				reason: "manual",
+			});
+			activeSession.agent.restore(input.messages);
+			activeSession.persistedMessages = input.messages;
 			return { updated: true };
-		});
-	}
-
-	private async enqueueCompactionStateWrite<T>(
-		session: ActiveSession,
-		action: () => Promise<T>,
-	): Promise<T> {
-		const previous = session.compactionStateWriteQueue ?? Promise.resolve();
-		const run = previous.catch(() => undefined).then(action);
-		const tracked = run.then(
-			() => undefined,
-			() => undefined,
-		);
-		session.compactionStateWriteQueue = tracked;
-		try {
-			return await run;
-		} finally {
-			if (session.compactionStateWriteQueue === tracked) {
-				session.compactionStateWriteQueue = undefined;
-			}
 		}
+		const messagesPath = await this.resolveMessagesPath(target);
+		if (!messagesPath) return { updated: false };
+		const current = await readPersistedTranscript(messagesPath, {
+			view: "active",
+		});
+		await this.invoke<void>("persistSessionCompaction", target, {
+			messages: current.messages,
+			compacted: input.messages,
+			systemPrompt: input.systemPrompt ?? current.systemPrompt,
+			reason: "manual",
+		});
+		return { updated: true };
 	}
 
 	async readLiveSessionMessages(
 		sessionId: string,
+		options?: ReadSessionMessagesOptions,
 	): Promise<LlmsProviders.MessageWithMetadata[]> {
 		const target = sessionId.trim();
 		if (!target) return [];
@@ -1805,26 +1574,46 @@ export class LocalRuntimeHost implements RuntimeHost {
 		// in-flight exchange (e.g. hosts that abort a turn and immediately
 		// re-read messages to rebuild the session for a plan/act mode switch).
 		const live = this.sessions.get(target);
+		if (options?.view === "history") {
+			if (!live) return this.readSessionMessages(target);
+			// The resident conversation is the active context; the history is
+			// on disk. Append what the context holds beyond the persisted
+			// active context: messages not written yet.
+			const messages = live.agent.getMessages();
+			const persisted = await readPersistedTranscriptViews(
+				await this.resolveMessagesPath(target),
+			);
+			return messages.length > persisted.active.length
+				? [...persisted.history, ...messages.slice(persisted.active.length)]
+				: persisted.history;
+		}
 		if (live) {
 			const messages = live.agent.getMessages();
 			if (messages.length > 0) {
 				return messages;
 			}
 		}
-		return this.readSessionMessages(target);
+		return this.readSessionMessages(target, { view: "active" });
 	}
 
 	async readSessionMessages(
 		sessionId: string,
+		options?: ReadSessionMessagesOptions,
 	): Promise<LlmsProviders.MessageWithMetadata[]> {
 		const target = sessionId.trim();
 		if (!target) return [];
-		const row = await this.getRow(target);
-		if (row?.messagesPath) {
-			return readPersistedMessagesFile(row.messagesPath);
-		}
-		const manifest = await this.readManifest(target);
-		return readPersistedMessagesFile(manifest?.messages_path);
+		return readPersistedMessagesFile(
+			await this.resolveMessagesPath(target),
+			options,
+		);
+	}
+
+	private async resolveMessagesPath(
+		sessionId: string,
+	): Promise<string | undefined> {
+		const row = await this.getRow(sessionId);
+		if (row?.messagesPath) return row.messagesPath;
+		return (await this.readManifest(sessionId))?.messages_path;
 	}
 
 	async dispatchHookEvent(payload: HookEventPayload): Promise<void> {
@@ -2464,15 +2253,6 @@ export class LocalRuntimeHost implements RuntimeHost {
 			metadata: session.sessionMetadata,
 			startedAt: session.startedAt,
 		})) as RootSessionArtifacts;
-		if (session.compactionState) {
-			const result = await this.persistActiveSessionCompactionState(
-				session,
-				session.compactionState,
-			);
-			if (!result.updated) {
-				session.compactionState = undefined;
-			}
-		}
 	}
 
 	private async markTurnRunning(session: ActiveSession): Promise<void> {
@@ -2917,7 +2697,6 @@ export class LocalRuntimeHost implements RuntimeHost {
 		sessionId: string,
 	): Promise<SessionAccumulatedUsage> {
 		const rootPath = resolve(rootMessagesPath);
-		const defaultRootMessagesFilename = `${sessionId}.messages.json`;
 		let filenames: string[];
 		try {
 			filenames = readdirSync(sessionDir);
@@ -2927,8 +2706,8 @@ export class LocalRuntimeHost implements RuntimeHost {
 
 		let usage = createInitialAccumulatedUsage();
 		for (const filename of filenames) {
-			if (!filename.endsWith(".messages.json")) continue;
-			if (filename === defaultRootMessagesFilename) continue;
+			if (!isMessagesFileName(filename)) continue;
+			if (messagesFileStem(filename) === sessionId) continue;
 			const messagesPath = resolve(sessionDir, filename);
 			if (messagesPath === rootPath) continue;
 			const messages = await readPersistedMessagesFile(messagesPath);

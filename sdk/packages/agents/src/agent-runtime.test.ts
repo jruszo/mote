@@ -21,7 +21,7 @@ import {
 	TOOL_REJECTION_SUFFIX,
 } from "@cline/shared";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { AgentRuntime } from "./index";
+import { AgentRuntime, readSnapshotMessagesShared } from "./index";
 
 beforeEach(() => {
 	resetSdkErrorRateLimiterForTests();
@@ -3391,13 +3391,13 @@ describe("AgentRuntime", () => {
 		await runtime.run("Hi");
 
 		// Two chunks within a second report progress once.
-		expect(eventTypes.filter((type) => type === "tool-call-delta")).toHaveLength(
-			1,
-		);
+		expect(
+			eventTypes.filter((type) => type === "tool-call-delta"),
+		).toHaveLength(1);
 		const events = capture.mock.calls.map(([input]) => input);
-		expect(events.some((input) => input.event === "agent.tool-call-delta")).toBe(
-			false,
-		);
+		expect(
+			events.some((input) => input.event === "agent.tool-call-delta"),
+		).toBe(false);
 		expect(
 			events.find((input) => input.event === "agent.run-finished")?.properties,
 		).toEqual(expect.objectContaining({ maxIdleMs: 42, status: "completed" }));
@@ -5130,5 +5130,160 @@ describe("AgentRuntime sdk.error reporting", () => {
 			operation: "agent.run",
 			finishReason: "content-filter",
 		});
+	});
+});
+
+describe("AgentRuntime snapshot transcript", () => {
+	function createStreamingRuntime() {
+		const model = new ScriptedModel([
+			() => [
+				{ type: "text-delta", text: "first " },
+				{ type: "text-delta", text: "second" },
+				{ type: "finish", reason: "stop" },
+			],
+		]);
+		return new AgentRuntime({ model, agentId: "agent-1" });
+	}
+
+	it("keeps each event snapshot at its own point in time when read later", async () => {
+		const runtime = createStreamingRuntime();
+		const events: AgentRuntimeEvent[] = [];
+		runtime.subscribe((event) => events.push(event));
+
+		await runtime.run("hello");
+
+		const delta = events.find((event) => event.type === "assistant-text-delta");
+		const finished = events.find((event) => event.type === "run-finished");
+		expect(delta?.snapshot.messages.map((message) => message.role)).toEqual([
+			"user",
+		]);
+		expect(finished?.snapshot.messages.map((message) => message.role)).toEqual([
+			"user",
+			"assistant",
+		]);
+	});
+
+	it("isolates snapshot messages from runtime state and later reads", async () => {
+		const runtime = createStreamingRuntime();
+		await runtime.run("hello");
+
+		const snapshot = runtime.snapshot();
+		const first = snapshot.messages;
+		expect(snapshot.messages).toBe(first);
+		(first as AgentMessage[]).pop();
+		const firstPart = first[0]?.content[0] as { text?: string };
+		firstPart.text = "mutated";
+
+		const fresh = runtime.snapshot().messages;
+		expect(fresh).toHaveLength(2);
+		expect((fresh[0]?.content[0] as { text?: string }).text).toBe("hello");
+	});
+
+	it("includes messages when a snapshot is spread or serialized", async () => {
+		const runtime = createStreamingRuntime();
+		await runtime.run("hello");
+
+		const snapshot = runtime.snapshot();
+		expect({ ...snapshot }.messages).toHaveLength(2);
+		expect(JSON.parse(JSON.stringify(snapshot)).messages).toHaveLength(2);
+		expect(structuredClone(snapshot).messages).toHaveLength(2);
+	});
+
+	it("lets a consumer replace snapshot messages", async () => {
+		const runtime = createStreamingRuntime();
+		await runtime.run("hello");
+
+		const snapshot = runtime.snapshot();
+		snapshot.messages = [];
+		expect(snapshot.messages).toEqual([]);
+		// A replaced transcript wins over the shared view too.
+		expect(readSnapshotMessagesShared(snapshot)).toEqual([]);
+	});
+
+	it("shares one uncloned transcript across snapshots until it changes", async () => {
+		const runtime = createStreamingRuntime();
+		await runtime.run("hello");
+
+		const first = readSnapshotMessagesShared(runtime.snapshot());
+		const second = readSnapshotMessagesShared(runtime.snapshot());
+		expect(second).toBe(first);
+		expect(first.map((message) => message.role)).toEqual(["user", "assistant"]);
+		// The defensive copy is a different object with the same content.
+		const cloned = runtime.snapshot().messages;
+		expect(cloned[0]).not.toBe(first[0]);
+		expect(cloned).toEqual(first);
+	});
+
+	it("shares frozen transcript messages with model requests", async () => {
+		const model = new ScriptedModel([
+			() => [
+				{ type: "text-delta", text: "one" },
+				{ type: "finish", reason: "stop" },
+			],
+			() => [
+				{ type: "text-delta", text: "two" },
+				{ type: "finish", reason: "stop" },
+			],
+		]);
+		const seen: AgentMessage[][] = [];
+		const runtime = new AgentRuntime({
+			model,
+			agentId: "agent-1",
+			prepareTurn: async (context) => {
+				seen.push([...context.messages]);
+				return undefined;
+			},
+		});
+		await runtime.run("first");
+		await runtime.continue("second");
+
+		const transcript = readSnapshotMessagesShared(runtime.snapshot());
+		// No per-turn copy: both turns see the transcript's own objects.
+		expect(seen[1][0]).toBe(transcript[0]);
+		expect(seen[0][0]).toBe(transcript[0]);
+		expect(seen[1][1]).toBe(transcript[1]);
+		// They are frozen, so an in-place edit fails instead of corrupting
+		// history.
+		expect(Object.isFrozen(transcript[0])).toBe(true);
+		expect(Object.isFrozen(transcript[0].content)).toBe(true);
+		expect(() => {
+			(transcript[0].content[0] as { text: string }).text = "edited";
+		}).toThrow(TypeError);
+	});
+
+	it("copies a hook's own messages once instead of freezing them", async () => {
+		const model = new ScriptedModel([
+			() => [
+				{ type: "text-delta", text: "ok" },
+				{ type: "finish", reason: "stop" },
+			],
+		]);
+		const replacement: AgentMessage = {
+			id: "replacement",
+			role: "user",
+			content: [{ type: "text", text: "rewritten" }],
+			createdAt: 1,
+		};
+		let requestMessages: readonly AgentMessage[] = [];
+		const runtime = new AgentRuntime({
+			model: {
+				stream: (request) => {
+					requestMessages = request.messages;
+					return model.stream(request);
+				},
+			},
+			agentId: "agent-1",
+			hooks: {
+				beforeModel: async () => ({ messages: [replacement] }),
+			},
+		});
+		await runtime.run("hello");
+
+		expect(requestMessages).toHaveLength(1);
+		expect(requestMessages[0]).not.toBe(replacement);
+		expect(requestMessages[0]).toEqual(replacement);
+		expect(Object.isFrozen(requestMessages[0])).toBe(true);
+		// The hook keeps ownership of the object it returned.
+		expect(Object.isFrozen(replacement)).toBe(false);
 	});
 });

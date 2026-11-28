@@ -9,5 +9,7 @@ export async function loadInteractiveResumeMessages(
 	if (!target) {
 		return undefined;
 	}
-	return await sessionManager.readMessages(target);
+	// A resumed session continues from its active context (the messages
+	// after the last compaction); the history stays on disk for display.
+	return await sessionManager.readMessages(target, { view: "active" });
 }

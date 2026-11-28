@@ -1,11 +1,9 @@
 import {
 	createContextCompactionPrepareTurn,
-	createSessionCompactionState,
 	type ProviderConfig,
 	type ProviderSettings,
 	type ProviderSettingsManager,
 	type ReasoningSettings,
-	type SessionCompactionState,
 	toProviderConfig,
 } from "@cline/core";
 import type { MessageWithMetadata } from "@cline/shared";
@@ -56,9 +54,8 @@ export async function compactInteractiveMessages(input: {
 	messages: MessageWithMetadata[];
 	abortSignal?: AbortSignal;
 }): Promise<{
-	compacted: boolean;
-	canonicalMessages: MessageWithMetadata[];
-	compactionState?: SessionCompactionState;
+	/** The compacted context, or undefined when nothing was compacted. */
+	compaction?: { messages: MessageWithMetadata[]; systemPrompt?: string };
 }> {
 	const modelInfo = input.config.knownModels?.[input.config.modelId];
 	const compactionModelInfo = modelInfo
@@ -92,11 +89,11 @@ export async function compactInteractiveMessages(input: {
 		{ mode: "manual" },
 	);
 	if (!compact) {
-		return { compacted: false, canonicalMessages: input.messages };
+		return {};
 	}
-	// Manual compaction intentionally summarizes the full canonical transcript
-	// instead of reusing a prior sidecar summary, which avoids summary-of-summary
-	// drift across repeated `/compact` calls.
+	// `messages` is the session's active context (the summary of any earlier
+	// compaction plus what followed it), so `/compact` compacts what the model
+	// currently sees rather than re-reading the whole history.
 	const conversationMessages = input.messages.filter(
 		(message) => message.metadata?.displayOnly !== true,
 	);
@@ -117,16 +114,14 @@ export async function compactInteractiveMessages(input: {
 		},
 	});
 	if (!result?.messages) {
-		return { compacted: false, canonicalMessages: input.messages };
+		return {};
 	}
 	return {
-		compacted: true,
-		canonicalMessages: input.messages,
-		compactionState: createSessionCompactionState({
-			sourceMessages: input.messages,
-			compactedMessages: result.messages,
-			conversationId: input.sessionId,
-			systemPrompt: result.systemPrompt,
-		}),
+		compaction: {
+			messages: result.messages,
+			...(result.systemPrompt !== undefined
+				? { systemPrompt: result.systemPrompt }
+				: {}),
+		},
 	};
 }

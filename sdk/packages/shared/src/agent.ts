@@ -236,6 +236,12 @@ export interface AgentTool<TInput = unknown, TOutput = unknown>
 
 export interface AgentModelRequest {
 	systemPrompt?: string;
+	/**
+	 * The runtime's own transcript messages, shared rather than copied per
+	 * request and frozen one level deep (message, content array, parts,
+	 * metadata). Hooks and `prepareTurn` change the request by returning new
+	 * messages; an in-place edit throws a `TypeError`.
+	 */
 	messages: readonly AgentMessage[];
 	tools: readonly AgentToolDefinition[];
 	/** Provider-executed tools enabled for this model request. */
@@ -249,6 +255,7 @@ export interface AgentRuntimePrepareTurnContext {
 	conversationId?: string;
 	parentAgentId?: string | null;
 	iteration: number;
+	/** The request's messages: shared and frozen (see `AgentModelRequest`). */
 	messages: readonly AgentMessage[];
 	systemPrompt?: string;
 	tools: readonly AgentToolDefinition[];
@@ -278,8 +285,15 @@ export interface AgentRuntimePrepareTurnContext {
 }
 
 export interface AgentRuntimePrepareTurnResult {
+	/** Replacement request messages. Unfrozen messages are copied once. */
 	messages?: readonly AgentMessage[];
 	systemPrompt?: string;
+	/**
+	 * Make `messages` the runtime transcript too, not only this request's
+	 * messages. Compaction sets it, so the transcript holds only the active
+	 * context instead of the whole history.
+	 */
+	replaceTranscript?: boolean;
 }
 
 /**
@@ -413,6 +427,10 @@ export interface AgentRunStartResult {
 export interface AgentBeforeModelResult {
 	stop?: boolean;
 	reason?: string;
+	/**
+	 * Replacement request messages. The request's messages are frozen, so
+	 * this is the only way to change them; unfrozen messages are copied once.
+	 */
 	messages?: readonly AgentMessage[];
 	tools?: readonly AgentToolDefinition[];
 	options?: Record<string, unknown>;
@@ -612,9 +630,9 @@ export interface AgentRuntimeConfig {
 	/**
 	 * Optional host-owned request projection hook invoked before each model call.
 	 *
-	 * Returned messages affect only the provider request for the current call.
-	 * They do not replace the canonical runtime transcript, are not persisted as
-	 * session history, and are not reflected in AgentRunResult.messages.
+	 * Returned messages affect only the provider request for the current call,
+	 * unless the result sets `replaceTranscript`: then they also replace the
+	 * runtime transcript and are reflected in AgentRunResult.messages.
 	 */
 	prepareTurn?: (
 		context: AgentRuntimePrepareTurnContext,

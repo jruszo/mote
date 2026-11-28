@@ -1,0 +1,5 @@
+{"type":"session","version":1,"agent":"lead","sessionId":"fixture-success-01"}
+{"type":"message","message":{"id":"msg_user_1","role":"user","content":[{"type":"text","text":"Inspect the README and summarize it."}]}}
+{"type":"message","message":{"id":"msg_assistant_1","role":"assistant","ts":1745343730123,"modelInfo":{"id":"claude-sonnet-4-6","provider":"anthropic","family":"claude-sonnet-4"},"content":[{"type":"thinking","thinking":"I should read the README first before summarizing."},{"type":"tool_use","id":"tool-call-1","name":"read_files","input":{"path":"/tmp/project/README.md"}}]}}
+{"type":"message","message":{"id":"msg_user_2","role":"user","content":[{"type":"tool_result","tool_use_id":"tool-call-1","content":"# Project\n\nA small test fixture.","is_error":false}]}}
+{"type":"message","message":{"id":"msg_assistant_2","role":"assistant","ts":1745343731456,"modelInfo":{"id":"claude-sonnet-4-6","provider":"anthropic","family":"claude-sonnet-4"},"metrics":{"inputTokens":21,"outputTokens":8,"cacheReadTokens":3,"cacheWriteTokens":1,"cost":0.13},"content":[{"type":"text","text":"The README describes a small test fixture project."}]}}

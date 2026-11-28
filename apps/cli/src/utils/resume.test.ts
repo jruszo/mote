@@ -11,7 +11,7 @@ describe("loadInteractiveResumeMessages", () => {
 		expect(manager.readMessages).not.toHaveBeenCalled();
 	});
 
-	it("loads messages through session manager readMessages", async () => {
+	it("loads the active context through session manager readMessages", async () => {
 		const expected = [
 			{ role: "user", content: [{ type: "text", text: "resume" }] },
 		];
@@ -22,7 +22,9 @@ describe("loadInteractiveResumeMessages", () => {
 			manager as never,
 			" session-123 ",
 		);
-		expect(manager.readMessages).toHaveBeenCalledWith("session-123");
+		expect(manager.readMessages).toHaveBeenCalledWith("session-123", {
+			view: "active",
+		});
 		expect(result).toEqual(expected);
 	});
 });

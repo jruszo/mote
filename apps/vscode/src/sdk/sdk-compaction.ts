@@ -3,19 +3,14 @@
 // Manual context compaction for the VSCode SDK adapter. This mirrors the CLI's
 // apps/cli/src/runtime/interactive/compaction.ts (`compactInteractiveMessages`):
 // it builds a manual-mode compaction `prepareTurn` via the SDK's
-// `createContextCompactionPrepareTurn` and runs it against the current session
-// transcript, returning the compacted working-context sidecar state.
+// `createContextCompactionPrepareTurn` and runs it against the session's
+// current (active) context, returning the compacted context.
 //
-// The VSCode coordinator persists that sidecar without replacing the canonical
-// transcript, so the active session and later resumes use compacted working
-// context while saved messages remain intact.
+// The VSCode coordinator applies it with `applySessionCompaction`: the session
+// continues from the compacted context, and the transcript keeps the replaced
+// messages as history.
 
-import {
-	type CoreSessionConfig,
-	createContextCompactionPrepareTurn,
-	createSessionCompactionState,
-	type SessionCompactionState,
-} from "@cline/core"
+import { type CoreSessionConfig, createContextCompactionPrepareTurn } from "@cline/core"
 import type { Message as SdkMessage, ModelInfo as SdkModelInfo } from "@cline/llms"
 import { Logger } from "@/shared/services/Logger"
 
@@ -32,7 +27,7 @@ export interface CompactSessionMessagesInput {
 	>
 	/** The active session id (used for telemetry keying). */
 	sessionId: string
-	/** The conversation transcript to compact (SDK message shape). */
+	/** The session's active context to compact (SDK message shape). */
 	messages: SdkMessage[]
 	/**
 	 * Receives the SDK's compaction status notices (started/completed/skipped
@@ -44,7 +39,7 @@ export interface CompactSessionMessagesInput {
 export interface CompactSessionMessagesResult {
 	compacted: boolean
 	messages: SdkMessage[]
-	compactionState?: SessionCompactionState
+	systemPrompt?: string
 }
 
 /**
@@ -117,11 +112,6 @@ export async function compactSessionMessages(input: CompactSessionMessagesInput)
 	return {
 		compacted: true,
 		messages: result.messages,
-		compactionState: createSessionCompactionState({
-			sourceMessages: input.messages,
-			compactedMessages: result.messages,
-			conversationId: input.sessionId,
-			systemPrompt: result.systemPrompt,
-		}),
+		...(result.systemPrompt !== undefined ? { systemPrompt: result.systemPrompt } : {}),
 	}
 }

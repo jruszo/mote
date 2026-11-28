@@ -3,7 +3,13 @@
 import { readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { extname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import type { MessageWithMetadata } from "@cline/shared";
+import {
+	isMessagesFileName,
+	type MessageWithMetadata,
+	type ParsedMessagesFile,
+	parseMessagesFile,
+	serializeMessagesFile,
+} from "@cline/shared";
 import { createContextCompactionPrepareTurn } from "../src/extensions/context/compaction";
 import {
 	DEFAULT_SUMMARY_MAX_OUTPUT_TOKENS,
@@ -39,11 +45,11 @@ Options:
   --max-output-tokens <count> Summarizer output limit (default: 4096)
   --preserve-recent-tokens <count>
                               Verbatim tail to retain (default: 0)
-	  --output <path>             Write canonical compacted messages JSON. With
+	  --output <path>             Write the compacted transcript (JSONL). With
 	                              --strategy both, .basic and .agentic are added
 	                              before the file extension.
 
-The directory must contain messages.json or exactly one *.messages.json file.
+The directory must contain exactly one *.messages.jsonl file.
 For agentic compaction, provider API key defaults are ANTHROPIC_API_KEY,
 CLINE_API_KEY, OPENAI_API_KEY, GOOGLE_API_KEY, or MISTRAL_API_KEY, according
 to --provider.`);
@@ -110,29 +116,25 @@ async function resolveMessagesPath(directory: string): Promise<string> {
 		throw new Error(`Not a directory: ${absoluteDirectory}`);
 	}
 	const names = await readdir(absoluteDirectory);
-	if (names.includes("messages.json"))
-		return join(absoluteDirectory, "messages.json");
-	const candidates = names.filter((name) => name.endsWith(".messages.json"));
+	const candidates = names.filter(isMessagesFileName);
 	if (candidates.length !== 1) {
 		throw new Error(
-			`Expected exactly one *.messages.json in ${absoluteDirectory}; found ${candidates.length}`,
+			`Expected exactly one *.messages.jsonl in ${absoluteDirectory}; found ${candidates.length}`,
 		);
 	}
 	return join(absoluteDirectory, candidates[0]);
 }
 
-function readMessages(payload: unknown): {
+function readMessages(parsed: ParsedMessagesFile | undefined): {
 	messages: MessageWithMetadata[];
 	systemPrompt: string;
 	sessionId: string;
 } {
-	if (!payload || typeof payload !== "object")
-		throw new Error("messages.json must contain an object");
-	const record = payload as Record<string, unknown>;
-	if (!Array.isArray(record.messages) || record.messages.length < 2) {
-		throw new Error("messages.json must contain at least two messages");
+	if (!parsed) throw new Error("The transcript contains no records");
+	if (parsed.messages.length < 2) {
+		throw new Error("The transcript must contain at least two messages");
 	}
-	for (const [index, message] of record.messages.entries()) {
+	for (const [index, message] of parsed.messages.entries()) {
 		if (!message || typeof message !== "object")
 			throw new Error(`messages[${index}] must be an object`);
 		const candidate = message as Record<string, unknown>;
@@ -147,12 +149,11 @@ function readMessages(payload: unknown): {
 		}
 	}
 	return {
-		messages: record.messages as MessageWithMetadata[],
-		systemPrompt:
-			typeof record.system_prompt === "string" ? record.system_prompt : "",
+		messages: parsed.messages as MessageWithMetadata[],
+		systemPrompt: parsed.systemPrompt ?? "",
 		sessionId:
-			typeof record.sessionId === "string"
-				? record.sessionId
+			typeof parsed.header?.sessionId === "string"
+				? parsed.header.sessionId
 				: "offline-compaction",
 	};
 }
@@ -212,8 +213,8 @@ if (apiKeyEnvironment && !apiKey)
 	throw new Error(`Missing API key in ${apiKeyEnvironment}`);
 
 const messagesPath = await resolveMessagesPath(directory);
-const payload = JSON.parse(await readFile(messagesPath, "utf8")) as unknown;
-const { messages, systemPrompt, sessionId } = readMessages(payload);
+const transcript = parseMessagesFile(await readFile(messagesPath, "utf8"));
+const { messages, systemPrompt, sessionId } = readMessages(transcript);
 const resolvedProviderId = providerId ?? "offline";
 const resolvedModelId = modelId ?? "offline";
 const providerConfig = {
@@ -291,14 +292,18 @@ for (const strategy of strategies) {
 			strategy,
 			strategySelection,
 		);
-		const outputPayload = {
-			...(payload as Record<string, unknown>),
-			updated_at: new Date().toISOString(),
-			messages: normalizeStoredMessagesForPersistence(result.messages),
-		};
+		const {
+			type: _type,
+			version: _version,
+			...header
+		} = transcript?.header ?? {};
 		await writeFile(
 			outputPath,
-			`${JSON.stringify(outputPayload, null, 2)}\n`,
+			serializeMessagesFile({
+				header: header as Parameters<typeof serializeMessagesFile>[0]["header"],
+				messages: normalizeStoredMessagesForPersistence(result.messages),
+				systemPrompt: systemPrompt || undefined,
+			}),
 			"utf8",
 		);
 		console.error(`Wrote ${strategy} compacted messages to ${outputPath}`);

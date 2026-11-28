@@ -658,10 +658,11 @@ export class AcpAgent implements Agent {
 			return;
 		}
 
-		// Save conversation history before teardown.
+		// Save the active context before teardown: the restarted session keeps
+		// the same id and transcript, and continues from it.
 		if (session.activeSessionId) {
 			session.pendingInitialMessages =
-				await session.sessionManager.readMessages(session.activeSessionId);
+				await session.sessionManager.readLiveMessages(session.activeSessionId);
 		}
 
 		if (session.abortController) {
@@ -713,10 +714,17 @@ export class AcpAgent implements Agent {
 		});
 
 		let initialMessages: MessageWithMetadata[] | undefined;
+		// What the caller replays to the client: the whole history.
+		let history: MessageWithMetadata[] | undefined;
 		if (options?.resume) {
-			initialMessages = await sessionManager
-				.readMessages(acpSessionId)
-				.catch(() => undefined);
+			// The session continues from its active context; the history is
+			// only replayed.
+			[initialMessages, history] = await Promise.all([
+				sessionManager
+					.readMessages(acpSessionId, { view: "active" })
+					.catch(() => undefined),
+				sessionManager.readMessages(acpSessionId).catch(() => undefined),
+			]);
 
 			if (!initialMessages || initialMessages.length === 0) {
 				await sessionManager
@@ -758,7 +766,7 @@ export class AcpAgent implements Agent {
 
 		session.sessionManager = sessionManager;
 		session.activeSessionId = started.sessionId;
-		return initialMessages;
+		return history ?? initialMessages;
 	}
 
 	private async buildConfig(session: SessionState): Promise<Config> {
