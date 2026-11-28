@@ -12,14 +12,14 @@ import type { BasicLogger } from "@cline/shared";
 import { ensureHookLogDir } from "@cline/shared/storage";
 import { nowIso, SessionArtifacts } from "../../services/session-artifacts";
 import {
-	buildMessagesFilePayload,
+	messagesFileHeaderFromContext,
+	normalizeStoredMessageForPersistence,
 	resolveMessagesFileContext,
 	writeEmptyMessagesFile,
 } from "../../services/session-data";
 import type {
 	SessionMessagesArtifactUploader,
 	SessionPersistenceAdapter,
-	StoredMessageWithMetadata,
 } from "../../types/session";
 import {
 	parseSessionCompactionState,
@@ -32,6 +32,7 @@ import {
 } from "../models/session-manifest";
 import type { SessionRow } from "../models/session-row";
 import { writeFileAtomic } from "./atomic-file";
+import { JsonlTranscriptWriter } from "./jsonl-transcript-writer";
 
 function isNotFoundError(error: unknown): boolean {
 	return (
@@ -103,6 +104,7 @@ interface SessionMessageWriteState {
 export class SessionManifestStore {
 	readonly artifacts: SessionArtifacts;
 	private readonly messageWrites = new Map<string, SessionMessageWriteState>();
+	private readonly transcriptWriter = new JsonlTranscriptWriter();
 
 	constructor(
 		private readonly adapter: SessionPersistenceAdapter,
@@ -121,6 +123,7 @@ export class SessionManifestStore {
 		path: string,
 		startedAt: string,
 	): void {
+		this.transcriptWriter.forget(path);
 		writeEmptyMessagesFile(path, startedAt, resolveMessagesFileContext(row));
 	}
 
@@ -304,25 +307,27 @@ export class SessionManifestStore {
 			typeof row.messagesPath === "string" && row.messagesPath.trim().length > 0
 				? row.messagesPath
 				: this.artifacts.sessionMessagesPath(sessionId);
-		const payload = buildMessagesFilePayload({
-			updatedAt: nowIso(),
-			context: resolveMessagesFileContext(row),
-			messages: messages as StoredMessageWithMetadata[],
+		this.transcriptWriter.write({
+			path,
+			header: messagesFileHeaderFromContext(resolveMessagesFileContext(row)),
+			messages,
 			systemPrompt,
+			normalize: normalizeStoredMessageForPersistence,
 		});
-		// No indentation: this file holds the whole transcript and is rewritten
-		// on every iteration, and pretty-printing inflates it by a third or more.
-		const contents = `${JSON.stringify(payload)}\n`;
-		mkdirSync(dirname(path), { recursive: true });
-		writeFileSync(path, contents, "utf8");
 		if (!this.messagesArtifactUploader) {
 			return;
 		}
 		try {
+			// `contents` is read from disk only if the uploader asks for it; most
+			// uploaders return early when the session has no remote storage.
+			let contents: string | undefined;
 			await this.messagesArtifactUploader.uploadMessagesFile({
 				sessionId,
 				path,
-				contents,
+				get contents() {
+					contents ??= readFileSync(path, "utf8");
+					return contents;
+				},
 				row,
 			});
 		} catch (error) {

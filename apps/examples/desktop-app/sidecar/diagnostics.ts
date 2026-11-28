@@ -159,7 +159,7 @@ export function buildDiagnosticsReport(
 		const manifest = readSessionManifest(sessionId);
 		if (!manifest) continue;
 		// Keep the manifest (title, provider, model, cwd, status…) but not the
-		// prompt text. Conversation contents (messages.json) are never read.
+		// prompt text. Conversation contents (messages.jsonl) are never read.
 		const { prompt: _prompt, ...rest } = manifest;
 		const metadata =
 			rest.metadata && typeof rest.metadata === "object"

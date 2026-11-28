@@ -1,7 +1,8 @@
 # Memory usage on long-running tasks
 
-Status: review findings plus the P0 fixes on branch `perf/memory-p0`.
-The benchmark that measures the effect, and its results, are at the end.
+Status: review findings, the P0 fixes, and append-only JSONL transcript
+persistence, on branch `perf/memory-p0`. The benchmark that measures the
+effect, and its results, are at the end.
 
 ## Why memory grows on long tasks
 
@@ -73,12 +74,14 @@ source in the benchmark):
 
 ### P1: structural follow-ups
 
-- **Append-only transcript persistence.** After the P0 changes, rewriting
-  the full `messages.json` per iteration is the largest remaining cost
-  (about 70% of the remaining wall time and ~150 MB of footprint in the
-  benchmark). A JSONL transcript would make each write proportional to the
-  new messages. This changes the on-disk format several clients read, so
-  it needs its own change.
+- ~~**Append-only transcript persistence.**~~ Done (change 8 below). After
+  the P0 changes, rewriting the full `messages.json` per iteration was the
+  largest remaining cost: about 60% of the remaining wall time and ~140 MB
+  of footprint in the benchmark.
+- **Remote artifact uploads still send the whole file.** When a session
+  has remote blob storage configured, each write reads the full JSONL file
+  back and uploads it. Uploading only the new records (append or multipart)
+  would remove that cost for enterprise sessions.
 - **One transcript, many copies.** The orchestrator rebuilds the
   `ConversationStore` mirror from the full snapshot on every
   `message-added`. Sync incrementally, or keep a single store.
@@ -127,6 +130,27 @@ in UI history and persisted sessions. This was left unchanged.
 | 5 | Partial-only streaming updates no longer trigger a full extension-state post; the partial-message stream carries them, and the next non-partial message or turn end posts the authoritative state. | `apps/vscode/src/sdk/sdk-session-event-coordinator.ts` |
 | 6 | Object tool outputs are serialized once per output object (`WeakMap`); the shared string is the one the `ConversationStore` already retains. | `core/src/session/persisted-tool-result-content.ts` |
 | 7 | Middle-truncation of oversized results is memoized by source string and limit, bounded to 32M source characters, and cleared on conversation reset. | `core/src/session/services/message-builder.ts` |
+| 8 | Transcripts are JSONL (`<id>.messages.jsonl`), replacing the single-document `messages.json`: a header line, one record per message, and `system_prompt` records (last wins). Each write appends only new messages. When an existing message changed or the list shrank (rewind, metadata merged into a turn), the file is truncated after the last unchanged message and the rest re-appended. The first write in a process, or a write after the file changed size behind the writer, rewrites the whole file. | `shared/src/session/messages-file.ts`, `core/src/session/stores/jsonl-transcript-writer.ts`, `session-manifest-store.ts`, readers in core, CLI and desktop |
+
+### Transcript format (change 8)
+
+- **Codec.** `parseMessagesFile` and the `serialize*` helpers in
+  `@cline/shared` are the only reader and writer of the format. Every
+  consumer uses them: core history and resume, hub notifications, the
+  desktop sidecar, the CLI live tests, and `scripts/compact-session.ts`.
+  Unparseable lines are skipped, so an interrupted append loses at most its
+  last record.
+- **No legacy format.** mote is a fresh fork, so the old
+  `<id>.messages.json` document is neither read nor written. A session
+  directory holding only an old file shows no history.
+- **Change detection.** Messages are compared by a structural fingerprint:
+  shape, keys, all lengths and numbers, plus 16 sampled characters per
+  string. An in-place edit that keeps every length and touches no sampled
+  character would not be rewritten. Messages are not edited that way in
+  practice.
+- **Remote uploads.** The uploaded object is the JSONL file itself, stored
+  under the `messages.jsonl` key. Its contents are read from disk only when
+  the uploader asks for them.
 
 ## Measuring
 
@@ -161,25 +185,62 @@ isolate persistence cost.
 
 Bun 1.4.2, Linux x86_64, default options (200 turns, 150 deltas per turn,
 30k-character tool results, 3 runs, median). "Before" is `main` at
-`cbc7d1419`.
+`cbc7d1419`. "P0" is changes 1–7 (commit `0e1cea5cf`). "JSONL" adds
+change 8. Raw results are in `sdk/docs/benchmarks/`.
 
-| Metric | Before | After | Change |
-|---|---:|---:|---:|
-| Wall time | 8919 ms | 2040 ms | -77.1% |
-| Peak memory in use | 791.5 MB | 464.2 MB | -41.4% |
-| Peak RSS | 761.6 MB | 464.2 MB | -39.0% |
-| Allocator footprint after GC | 681.5 MB | 442.0 MB | -35.1% |
-| Live heap growth after GC | 31.9 MB | 33.6 MB | +5.3% |
-| Early turn time | 7.0 ms | 3.0 ms | -57.1% |
-| Late turn time | 81.2 ms | 17.7 ms | -78.2% |
-| Persisted transcript | 7.05 MB | 6.97 MB | -1.1% |
+| Metric | Before | P0 | JSONL | JSONL vs before |
+|---|---:|---:|---:|---:|
+| Wall time | 8919 ms | 2040 ms | 770 ms | -91.4% |
+| Peak memory in use | 791.5 MB | 464.2 MB | 326.5 MB | -58.7% |
+| Peak RSS | 761.6 MB | 464.2 MB | 326.5 MB | -57.1% |
+| Allocator footprint after GC | 681.5 MB | 442.0 MB | 316.9 MB | -53.5% |
+| Live heap growth after GC | 31.9 MB | 33.6 MB | 33.5 MB | +5.0% |
+| Early turn time | 7.0 ms | 3.0 ms | 2.4 ms | -65.7% |
+| Late turn time | 81.2 ms | 17.7 ms | 5.9 ms | -92.7% |
+| Persisted transcript | 7.05 MB | 6.97 MB | 6.99 MB | -0.9% |
 
-- **Turn cost.** Late turns were 11.6× slower than early ones before and
-  5.9× after. The remaining growth is mostly the full-file persistence
-  rewrite: with `--no-persist` the same run takes ~0.6 s and peaks at
-  ~326 MB, about 120 MB above the process baseline.
-- **Live growth.** The +1.7 MB is the truncation memo (one cut copy per
+- **Turn cost.** Late turns were 11.6× slower than early ones before, 5.9×
+  after P0, and 2.5× with JSONL. The JSONL run now matches the
+  `--no-persist` run (~0.6–0.8 s, ~326 MB peak), so persistence is no
+  longer a measurable cost. What remains is the transcript itself and
+  per-turn request building.
+- **Live growth.** The +1.6 MB is the truncation memo (one cut copy per
   oversized result). It is bounded and reset with the conversation.
 - **File size.** The transcript barely shrinks because tool output strings
-  dominate it; dropping indentation matters more for transcripts with many
-  small messages.
+  dominate it. The benchmark checks that the persisted file round-trips to
+  the full transcript.
+
+### Long run: 10× (2,000 turns, 4,000 messages, ~70 MB transcript)
+
+Same options with `--turns 2000`, run against each version's code in its
+own worktree. "Original" is one run (it takes 16 minutes); P0 and JSONL are
+the median of 3. Raw results: `benchmarks/memory-2000turns-*.json`.
+
+| Metric | Original | P0 | JSONL | JSONL vs original |
+|---|---:|---:|---:|---:|
+| Wall time | 977.6 s | 314.1 s | 161.1 s | -83.5% |
+| Peak memory in use | 2375 MB | 2546 MB | 1540 MB | -35.2% |
+| Peak RSS | 2103 MB | 2491 MB | 1530 MB | -27.2% |
+| Allocator footprint after GC | 1618 MB | 2025 MB | 1327 MB | -18.0% |
+| Live heap growth after GC | 230 MB | 252 MB | 264 MB | +14.8% |
+| Early turn time | 42.8 ms | 9.9 ms | 3.8 ms | -91.1% |
+| Late turn time | 1018.7 ms | 328.7 ms | 174.7 ms | -82.9% |
+
+- **Persistence is free at this scale too.** The JSONL run with
+  `--no-persist` takes 164 s and peaks at 1552 MB, the same as with
+  persistence on.
+- **P0 alone does not lower peak memory on long runs.** It cuts wall time
+  by two thirds, but its full-file rewrites then happen three times as
+  often per second. Together with its caches, peak memory ends up 7%
+  above the original. JSONL removes the rewrites; that is where the
+  long-run memory win comes from.
+- **Live growth is higher.** The extra ~34 MB is the caches (truncation
+  memo, serialized tool outputs, token estimates). They scale with the
+  transcript and are bounded.
+- **What remains is quadratic in-memory work.** Late turns are still 46×
+  slower than early ones, and the cost is entirely in-process. It has not
+  been profiled yet. The likely sources are per-turn work proportional to
+  the whole history: the
+  `ConversationStore` rebuild on every `message-added`, transcript
+  conversion, request building, and compaction hashing. These are the P1
+  items above.

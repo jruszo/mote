@@ -14,7 +14,7 @@ export async function exportHistorySession(input: {
 	const { sessionId, format, outputPath, outputDirectory } = input;
 	const data = await readSessionMessagesArtifact(sessionId);
 	if (!data) {
-		throw new Error(`Session ${sessionId} not found or has no messages.json`);
+		throw new Error(`Session ${sessionId} not found or has no messages`);
 	}
 
 	const targetPath = outputPath?.trim()

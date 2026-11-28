@@ -1,0 +1,59 @@
+{
+  "label": "original",
+  "runtime": "bun 1.4.2",
+  "options": {
+    "turns": 2000,
+    "deltas": 150,
+    "deltaChars": 24,
+    "toolChars": 30000,
+    "persist": true
+  },
+  "runs": [
+    {
+      "wallMs": 977611,
+      "peakHeapUsedMB": 2375.4,
+      "peakRssMB": 2102.6,
+      "retainedHeapMB": 1618.2,
+      "liveGrowthMB": 229.7,
+      "baselineHeapMB": 198.9,
+      "earlyTurnMs": 42.8,
+      "lateTurnMs": 1018.7,
+      "heapCurveMB": [
+        781.7,
+        739,
+        1037.8,
+        1417.7,
+        1387.9,
+        1005.3,
+        1147.5,
+        1165.8,
+        1231.2
+      ],
+      "persistedFileBytes": 70754381,
+      "transcriptMessages": 4000
+    }
+  ],
+  "median": {
+    "wallMs": 977611,
+    "peakHeapUsedMB": 2375.4,
+    "peakRssMB": 2102.6,
+    "retainedHeapMB": 1618.2,
+    "liveGrowthMB": 229.7,
+    "baselineHeapMB": 198.9,
+    "earlyTurnMs": 42.8,
+    "lateTurnMs": 1018.7,
+    "heapCurveMB": [
+      781.7,
+      739,
+      1037.8,
+      1417.7,
+      1387.9,
+      1005.3,
+      1147.5,
+      1165.8,
+      1231.2
+    ],
+    "persistedFileBytes": 70754381,
+    "transcriptMessages": 4000
+  }
+}

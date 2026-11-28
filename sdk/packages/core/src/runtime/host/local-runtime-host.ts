@@ -11,9 +11,11 @@ import {
 	createSessionId,
 	type ITelemetryService,
 	isLikelyAuthError,
+	isMessagesFileName,
+	messagesFileStem,
 	normalizeUserInput,
 } from "@cline/shared";
-import { setHomeDirIfUnset } from "@cline/shared/storage";
+import { messagesFilePath, setHomeDirIfUnset } from "@cline/shared/storage";
 import { isOAuthProvider } from "../../auth/provider-auth-registry";
 import type { ConnectorsRequest } from "../../extensions/composio/composio-meta-tools";
 import {
@@ -592,7 +594,7 @@ export class LocalRuntimeHost implements RuntimeHost {
 		}
 
 		const sessionDir = join(sessionsDir, sessionId);
-		const messagesPath = join(sessionDir, `${sessionId}.messages.json`);
+		const messagesPath = messagesFilePath(sessionDir, sessionId);
 		const manifestPath = join(sessionDir, `${sessionId}.json`);
 		const workspacePath = resolveWorkspacePath(input.config);
 
@@ -2917,7 +2919,6 @@ export class LocalRuntimeHost implements RuntimeHost {
 		sessionId: string,
 	): Promise<SessionAccumulatedUsage> {
 		const rootPath = resolve(rootMessagesPath);
-		const defaultRootMessagesFilename = `${sessionId}.messages.json`;
 		let filenames: string[];
 		try {
 			filenames = readdirSync(sessionDir);
@@ -2927,8 +2928,8 @@ export class LocalRuntimeHost implements RuntimeHost {
 
 		let usage = createInitialAccumulatedUsage();
 		for (const filename of filenames) {
-			if (!filename.endsWith(".messages.json")) continue;
-			if (filename === defaultRootMessagesFilename) continue;
+			if (!isMessagesFileName(filename)) continue;
+			if (messagesFileStem(filename) === sessionId) continue;
 			const messagesPath = resolve(sessionDir, filename);
 			if (messagesPath === rootPath) continue;
 			const messages = await readPersistedMessagesFile(messagesPath);

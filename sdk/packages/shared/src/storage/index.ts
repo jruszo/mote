@@ -1,3 +1,4 @@
+export { messagesFilePath } from "./messages-file-path";
 export { resolveExistingFilePath } from "./path-resolution";
 export {
 	AGENT_CONFIG_DIRECTORY_NAME,

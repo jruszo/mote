@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { basename, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
 	buildConnectionUpdate,
@@ -38,6 +38,7 @@ import {
 	type ConsecutiveMistakeLimitContext,
 	type ConsecutiveMistakeLimitDecision,
 	formatUserCommandBlock,
+	parseMessagesFile,
 	type SessionPluginIssue,
 } from "@cline/shared";
 import {
@@ -69,7 +70,7 @@ import {
 	sendEvent,
 } from "./context";
 import { isCloudAgentsEnabled } from "./feature-flags";
-import { readSessionManifest, sharedSessionDataDir } from "./paths";
+import { readSessionManifest, sharedSessionMessagesPath } from "./paths";
 import { runPluginSlashCommand } from "./plugin-commands";
 import {
 	readReasoningEffort,
@@ -408,18 +409,13 @@ export function refreshWorkspaceMetadata(cwd: string): void {
 function readPersistedChatMessages(
 	sessionId: string,
 ): MessageWithMetadata[] | null {
-	const path = join(
-		sharedSessionDataDir(),
-		sessionId,
-		`${sessionId}.messages.json`,
-	);
+	const path = sharedSessionMessagesPath(sessionId);
 	if (!existsSync(path)) return null;
 	try {
-		const parsed = JSON.parse(readFileSync(path, "utf8").trim()) as
-			| { messages?: MessageWithMetadata[] }
-			| MessageWithMetadata[];
-		if (Array.isArray(parsed)) return parsed;
-		return Array.isArray(parsed.messages) ? parsed.messages : null;
+		return (
+			parseMessagesFile<MessageWithMetadata>(readFileSync(path, "utf8"))
+				?.messages ?? null
+		);
 	} catch {
 		return null;
 	}

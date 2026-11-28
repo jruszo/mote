@@ -11,6 +11,7 @@
 import { existsSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { parseMessagesFile } from "@cline/shared";
 import { test } from "@microsoft/tui-test";
 import {
 	CLINE_BIN,
@@ -35,7 +36,7 @@ function findMessagesArtifacts(root: string): string[] {
 				stack.push(fullPath);
 				continue;
 			}
-			if (entry.isFile() && entry.name.endsWith(".messages.json")) {
+			if (entry.isFile() && entry.name.endsWith(".messages.jsonl")) {
 				out.push(fullPath);
 			}
 		}
@@ -67,13 +68,13 @@ test.describe("cline --json persisted messages contract - authenticated @live", 
 			throw new Error(`No messages artifacts found in ${sessionDataDir}`);
 		}
 		const artifactPath = files[files.length - 1] as string;
-		const parsed = JSON.parse(readFileSync(artifactPath, "utf8")) as {
-			messages?: Array<Record<string, unknown>>;
-		};
-		if (!Array.isArray(parsed.messages)) {
-			throw new Error(`messages array missing in artifact: ${artifactPath}`);
+		const parsed = parseMessagesFile<Record<string, unknown>>(
+			readFileSync(artifactPath, "utf8"),
+		);
+		if (!parsed) {
+			throw new Error(`no transcript records in artifact: ${artifactPath}`);
 		}
-		const messages = parsed.messages ?? [];
+		const messages = parsed.messages;
 		const assistantMessages = messages.filter(
 			(message) => message?.role === "assistant",
 		);

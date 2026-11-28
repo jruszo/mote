@@ -1,10 +1,10 @@
 // ---------------------------------------------------------------------------
-// Per-turn usage metrics in messages.json — multi-iteration agent loop (@live)
+// Per-turn usage metrics in messages.jsonl — multi-iteration agent loop (@live)
 //
-// Verifies that each assistant message in messages.json carries its own
+// Verifies that each assistant message in messages.jsonl carries its own
 // per-turn token usage rather than the session total. This exercises the
 // full path: real Agent class → real stream parsing → metrics stamped on
-// each assistant message at append time → persisted to messages.json.
+// each assistant message at append time → persisted to messages.jsonl.
 //
 // The cassette has two API calls:
 //   Turn 1: tool call (run_commands)     — usage: 1000 in / 25 out / 50 cacheWrite / 200 cacheRead
@@ -21,6 +21,7 @@
 import { existsSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { parseMessagesFile } from "@cline/shared";
 import { test } from "@microsoft/tui-test";
 import {
 	CLINE_BIN,
@@ -43,7 +44,7 @@ function findMessagesArtifacts(root: string): string[] {
 				stack.push(fullPath);
 				continue;
 			}
-			if (entry.isFile() && entry.name.endsWith(".messages.json")) {
+			if (entry.isFile() && entry.name.endsWith(".messages.jsonl")) {
 				out.push(fullPath);
 			}
 		}
@@ -51,7 +52,7 @@ function findMessagesArtifacts(root: string): string[] {
 	return out.sort();
 }
 
-test.describe("per-turn metrics in messages.json — multi-iteration @live", () => {
+test.describe("per-turn metrics in messages.jsonl — multi-iteration @live", () => {
 	const sessionDataDir = mkdtempSync(join(tmpdir(), "cline-per-turn-metrics-"));
 	test.use({
 		program: {
@@ -76,11 +77,11 @@ test.describe("per-turn metrics in messages.json — multi-iteration @live", () 
 			throw new Error(`No messages artifacts found in ${sessionDataDir}`);
 		}
 
-		const parsed = JSON.parse(
+		const parsed = parseMessagesFile<Record<string, unknown>>(
 			readFileSync(files[files.length - 1] as string, "utf8"),
-		) as { messages?: Array<Record<string, unknown>> };
+		);
 
-		const assistants = (parsed.messages ?? []).filter(
+		const assistants = (parsed?.messages ?? []).filter(
 			(m) => m?.role === "assistant",
 		);
 

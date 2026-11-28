@@ -612,6 +612,21 @@ export {
 } from "./session/hook-context";
 export { createSessionId } from "./session/index";
 export type {
+	MessagesFileHeader,
+	ParsedMessagesFile,
+} from "./session/messages-file";
+export {
+	isMessagesFileName,
+	MESSAGES_FILE_FORMAT_VERSION,
+	MESSAGES_FILE_SUFFIX,
+	messagesFileStem,
+	parseMessagesFile,
+	serializeMessageRecord,
+	serializeMessagesFile,
+	serializeMessagesFileHeader,
+	serializeSystemPromptRecord,
+} from "./session/messages-file";
+export type {
 	SessionLineage,
 	SessionRuntimeRecordShape,
 	SharedSessionStatus,

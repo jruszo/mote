@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { SqliteSessionStore } from "@cline/core";
-import type { MessageWithMetadata } from "@cline/shared";
+import { type MessageWithMetadata, parseMessagesFile } from "@cline/shared";
 
 /**
  * Child agents of a chat session: `spawn_agent` subagent runs and team-task
@@ -37,13 +37,10 @@ function readMessagesFile(path: string): MessageWithMetadata[] | null {
 		return null;
 	}
 	try {
-		const parsed = JSON.parse(readFileSync(path, "utf8")) as
-			| { messages?: MessageWithMetadata[] }
-			| MessageWithMetadata[];
-		if (Array.isArray(parsed)) {
-			return parsed;
-		}
-		return Array.isArray(parsed.messages) ? parsed.messages : [];
+		return (
+			parseMessagesFile<MessageWithMetadata>(readFileSync(path, "utf8"))
+				?.messages ?? null
+		);
 	} catch {
 		return null;
 	}

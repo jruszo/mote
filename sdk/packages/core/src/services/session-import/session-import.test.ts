@@ -7,6 +7,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { parseMessagesFile } from "@cline/shared";
 import { loadSqliteDb } from "@cline/shared/db";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CoreSessionService } from "../../session/services/session-service";
@@ -194,6 +195,18 @@ function writeClaudeCodeFixture(projectsDir: string): string {
 	];
 	writeFileSync(join(dir, "abc.jsonl"), jsonl(lines));
 	return dir;
+}
+
+/** Read a session transcript (JSONL or legacy JSON) in the legacy document shape. */
+function readTranscript(path: string): Record<string, any> {
+	const parsed = parseMessagesFile(readFileSync(path, "utf8"));
+	return {
+		...parsed?.header,
+		messages: parsed?.messages ?? [],
+		...(parsed?.systemPrompt !== undefined
+			? { system_prompt: parsed.systemPrompt }
+			: {}),
+	};
 }
 
 describe("ClaudeCodeImportAdapter", () => {
@@ -939,9 +952,9 @@ describe("SessionImportService", () => {
 			(row?.metadata as Record<string, unknown>)?.checkpoint,
 		).toBeUndefined();
 
-		// Messages artifact is a valid v1 payload with ≥1 message, and its
+		// Messages artifact is a valid JSONL transcript with ≥1 message, and its
 		// origin block carries the import provenance.
-		const payload = JSON.parse(readFileSync(row?.messagesPath ?? "", "utf8"));
+		const payload = readTranscript(row?.messagesPath ?? "");
 		expect(payload.version).toBe(1);
 		expect(payload.origin).toMatchObject({
 			source: "desktop",
@@ -997,7 +1010,7 @@ describe("SessionImportService", () => {
 		expect(importedFrom?.sourceProvider).toBe("anthropic");
 		expect(importedFrom?.sourceModel).toBe("claude-fable-5");
 		// Per-message model info still reflects what actually produced it.
-		const payload = JSON.parse(readFileSync(row?.messagesPath ?? "", "utf8"));
+		const payload = readTranscript(row?.messagesPath ?? "");
 		const assistant = payload.messages.find(
 			(message: { role: string }) => message.role === "assistant",
 		);

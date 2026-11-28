@@ -17,6 +17,7 @@ import {
 	type AgentRuntimeEvent,
 	type BasicLogger,
 	isChatWorkspacePath,
+	serializeMessagesFile,
 	TeamMessageType,
 	type TeamRunRecord,
 } from "@cline/shared";
@@ -1672,14 +1673,14 @@ describe("LocalRuntimeHost", () => {
 
 	it("reads manifest-only session records and messages", async () => {
 		const sessionId = "manifest-only-session";
-		const messagesPath = join(isolatedHomeDir, "messages.json");
+		const messagesPath = join(isolatedHomeDir, "s.messages.jsonl");
 		const messages = [
 			{ role: "user" as const, content: "from manifest" },
 			{ role: "assistant" as const, content: "loaded" },
 		];
 		writeFileSync(
 			messagesPath,
-			`${JSON.stringify({ version: 1, messages })}\n`,
+			serializeMessagesFile({ header: {}, messages }),
 			"utf8",
 		);
 		const manifest: SessionManifest = {
@@ -5134,12 +5135,12 @@ describe("LocalRuntimeHost", () => {
 		const sessionId = "sess-resume-readonly";
 		const sessionsDir = join(isolatedHomeDir, "sessions");
 		const sessionDir = join(sessionsDir, sessionId);
-		const messagesPath = join(sessionDir, `${sessionId}.messages.json`);
+		const messagesPath = join(sessionDir, `${sessionId}.messages.jsonl`);
 		mkdirSync(sessionDir, { recursive: true });
 		writeFileSync(
-			join(sessionDir, "investigator__resume.messages.json"),
-			`${JSON.stringify({
-				version: 1,
+			join(sessionDir, "investigator__resume.messages.jsonl"),
+			serializeMessagesFile({
+				header: {},
 				messages: [
 					{
 						role: "assistant",
@@ -5153,7 +5154,7 @@ describe("LocalRuntimeHost", () => {
 						},
 					},
 				],
-			})}\n`,
+			}),
 			"utf8",
 		);
 		const manifest = {
@@ -5355,7 +5356,7 @@ describe("LocalRuntimeHost", () => {
 		const sessionId = "sess-resume-aggregate-metadata";
 		const sessionsDir = join(isolatedHomeDir, "sessions");
 		const sessionDir = join(sessionsDir, sessionId);
-		const messagesPath = join(sessionDir, `${sessionId}.messages.json`);
+		const messagesPath = join(sessionDir, `${sessionId}.messages.jsonl`);
 		mkdirSync(sessionDir, { recursive: true });
 		const aggregateUsage = {
 			inputTokens: 18,
@@ -7038,7 +7039,11 @@ describe("LocalRuntimeHost", () => {
 				{ role: "user", content: "hi" },
 				{ role: "assistant", content: "hello" },
 			] as MessageWithMetadata[];
-			writeFileSync(messagesPath, JSON.stringify(persistedMessages), "utf8");
+			writeFileSync(
+				messagesPath,
+				serializeMessagesFile({ header: {}, messages: persistedMessages }),
+				"utf8",
+			);
 			const manifest = {
 				...createManifest(sessionId),
 				messages_path: messagesPath,
@@ -7324,7 +7329,11 @@ describe("LocalRuntimeHost", () => {
 			const sourceMessages: MessageWithMetadata[] = [
 				{ role: "user", content: "source" },
 			];
-			writeFileSync(messagesPath, JSON.stringify(sourceMessages), "utf8");
+			writeFileSync(
+				messagesPath,
+				serializeMessagesFile({ header: {}, messages: sourceMessages }),
+				"utf8",
+			);
 			const current = createSessionCompactionState({
 				sourceMessages,
 				compactedMessages: [{ role: "user", content: "current" }],

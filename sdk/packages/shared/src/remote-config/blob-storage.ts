@@ -1,6 +1,7 @@
 import { createHmac } from "node:crypto";
 import { basename } from "node:path";
 import { AwsClient } from "aws4fetch";
+import { MESSAGES_FILE_SUFFIX } from "../session/messages-file";
 import type {
 	PromptUploading,
 	RemoteConfig,
@@ -374,8 +375,8 @@ function buildBlobObjectKey(
 		"sessions",
 		userDistinctId,
 		sessionId,
-		messagesPath?.endsWith("messages.json")
-			? "messages.json"
+		messagesPath?.endsWith(MESSAGES_FILE_SUFFIX)
+			? "messages.jsonl"
 			: basename(messagesPath),
 	].filter((value): value is string => Boolean(value?.trim()));
 	return parts.join("/");

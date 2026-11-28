@@ -9,6 +9,7 @@ import {
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { parseMessagesFile } from "@cline/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SqliteSessionStore } from "../../services/storage/sqlite-session-store";
 import { SessionSource } from "../../types/common";
@@ -25,6 +26,18 @@ const sqliteAvailable = (() => {
 		return false;
 	}
 })();
+
+/** Read a session transcript (JSONL or legacy JSON) in the legacy document shape. */
+function readTranscript(path: string): Record<string, any> {
+	const parsed = parseMessagesFile(readFileSync(path, "utf8"));
+	return {
+		...parsed?.header,
+		messages: parsed?.messages ?? [],
+		...(parsed?.systemPrompt !== undefined
+			? { system_prompt: parsed.systemPrompt }
+			: {}),
+	};
+}
 
 describe("UnifiedSessionPersistenceService", () => {
 	const tempDirs: string[] = [];
@@ -78,18 +91,18 @@ describe("UnifiedSessionPersistenceService", () => {
 		);
 		await Promise.all(writes);
 
+		expect(artifacts.messagesPath.endsWith(".messages.jsonl")).toBe(true);
 		const contents = readFileSync(artifacts.messagesPath, "utf8");
-		const payload = JSON.parse(contents) as { messages?: unknown[] };
-		expect(payload.messages).toHaveLength(4);
-		// Written compactly: the transcript is not pretty-printed.
-		expect(contents.trimEnd()).not.toContain("\n");
+		expect(readTranscript(artifacts.messagesPath).messages).toHaveLength(4);
+		// One header line plus one line per message.
+		expect(contents.trimEnd().split("\n")).toHaveLength(5);
 
 		await service.persistSessionMessages(sessionId, [
 			{ role: "user", content: "after the burst" },
 		]);
 		expect(
 			(
-				JSON.parse(readFileSync(artifacts.messagesPath, "utf8")) as {
+				readTranscript(artifacts.messagesPath) as {
 					messages?: unknown[];
 				}
 			).messages,
@@ -150,9 +163,9 @@ describe("UnifiedSessionPersistenceService", () => {
 				{ role: "user", content: "hello again" },
 			]);
 
-			const payload = JSON.parse(
-				readFileSync(artifacts.messagesPath, "utf8"),
-			) as { messages?: unknown[] };
+			const payload = readTranscript(artifacts.messagesPath) as {
+				messages?: unknown[];
+			};
 			expect(payload.messages).toHaveLength(1);
 			const rows = await service.listSessions();
 			expect(rows.map((row) => row.sessionId)).toContain(sessionId);
@@ -250,9 +263,9 @@ describe("UnifiedSessionPersistenceService", () => {
 		expect(
 			JSON.parse(readFileSync(artifacts.manifestPath, "utf8")),
 		).toHaveProperty("compaction_path", artifacts.compactionPath);
-		const messagesPayload = JSON.parse(
-			readFileSync(artifacts.messagesPath, "utf8"),
-		) as { messages?: unknown[] };
+		const messagesPayload = readTranscript(artifacts.messagesPath) as {
+			messages?: unknown[];
+		};
 		const compactionPayload = JSON.parse(
 			readFileSync(artifacts.compactionPath ?? "", "utf8"),
 		) as { messages?: unknown[]; source_message_count?: number };
@@ -521,7 +534,7 @@ describe("UnifiedSessionPersistenceService", () => {
 			);
 			expect(row?.messagesPath).toBeTruthy();
 			const path = row?.messagesPath as string;
-			const payload = JSON.parse(readFileSync(path, "utf8")) as {
+			const payload = readTranscript(path) as {
 				agent?: string;
 				sessionId?: string;
 				taskType?: string;
@@ -644,9 +657,7 @@ describe("UnifiedSessionPersistenceService", () => {
 		expect(row?.pid).toBe(process.pid);
 		expect(row?.status).toBe("completed");
 		expect(row?.messagesPath).toBeTruthy();
-		const payload = JSON.parse(
-			readFileSync(row?.messagesPath as string, "utf8"),
-		) as {
+		const payload = readTranscript(row?.messagesPath as string) as {
 			messages: Array<Record<string, unknown>>;
 		};
 		const assistant = payload.messages[1] as Record<string, unknown>;
@@ -778,7 +789,7 @@ describe("UnifiedSessionPersistenceService", () => {
 			expect(uploadMessagesFile).toHaveBeenCalledWith(
 				expect.objectContaining({
 					sessionId,
-					path: expect.stringContaining(`${sessionId}.messages.json`),
+					path: expect.stringContaining(`${sessionId}.messages.jsonl`),
 					contents: expect.stringContaining('"role":"user"'),
 					row: expect.objectContaining({
 						sessionId,

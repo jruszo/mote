@@ -10,7 +10,11 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type * as LlmsProviders from "@cline/llms";
-import type { AgentResult } from "@cline/shared";
+import {
+	type AgentResult,
+	parseMessagesFile,
+	serializeMessagesFile,
+} from "@cline/shared";
 import { setClineDir, setHomeDir } from "@cline/shared/storage";
 import { nanoid } from "nanoid";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -83,7 +87,7 @@ class LocalFileSessionService {
 		mkdirSync(sessionPath, { recursive: true });
 
 		const manifestPath = join(sessionPath, `${sessionId}.json`);
-		const messagesPath = join(sessionPath, `${sessionId}.messages.json`);
+		const messagesPath = join(sessionPath, `${sessionId}.messages.jsonl`);
 		const prompt = input.prompt?.trim() || undefined;
 		const manifest: SessionManifest = {
 			version: 1,
@@ -112,7 +116,7 @@ class LocalFileSessionService {
 		);
 		writeFileSync(
 			messagesPath,
-			`${JSON.stringify({ version: 1, updated_at: startedAt, messages: [] }, null, 2)}\n`,
+			serializeMessagesFile({ header: { sessionId }, messages: [] }),
 			"utf8",
 		);
 
@@ -162,18 +166,13 @@ class LocalFileSessionService {
 		if (!row?.messagesPath) {
 			throw new Error(`session not found: ${sessionId}`);
 		}
-		const payload: {
-			version: number;
-			updated_at: string;
-			systemPrompt?: string;
-			messages: LlmsProviders.Message[];
-		} = { version: 1, updated_at: nowIso(), messages };
-		if (systemPrompt !== undefined && systemPrompt !== "") {
-			payload.systemPrompt = systemPrompt;
-		}
 		writeFileSync(
 			row.messagesPath,
-			`${JSON.stringify(payload, null, 2)}\n`,
+			serializeMessagesFile({
+				header: { sessionId },
+				messages,
+				systemPrompt: systemPrompt || undefined,
+			}),
 			"utf8",
 		);
 	}
@@ -566,10 +565,10 @@ describe("LocalRuntimeHost e2e", () => {
 			prompt: "Inspect the README",
 		});
 
-		const payload = JSON.parse(readFileSync(started.messagesPath, "utf8")) as {
-			messages?: Array<Record<string, unknown>>;
-		};
-		const persisted = payload.messages ?? [];
+		const payload = parseMessagesFile<Record<string, unknown>>(
+			readFileSync(started.messagesPath, "utf8"),
+		);
+		const persisted = payload?.messages ?? [];
 		expect(persisted).toHaveLength(4);
 
 		const firstAssistant = persisted[1] as {

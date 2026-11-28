@@ -1,6 +1,7 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { serializeMessagesFile } from "@cline/shared";
 import { afterEach, describe, expect, it } from "vitest";
 import { readPersistedMessagesFile } from "./runtime-host-support";
 
@@ -20,28 +21,32 @@ describe("readPersistedMessagesFile", () => {
 		// Display surfaces format for themselves via formatDisplayUserInput.
 		const dir = await mkdtemp(join(tmpdir(), "runtime-host-support-"));
 		tempDirs.push(dir);
-		const messagesPath = join(dir, "messages.json");
+		const messagesPath = join(dir, "s.messages.jsonl");
 		await writeFile(
 			messagesPath,
-			JSON.stringify([
-				{
-					role: "user",
-					content: '<user_input mode="act">spawn a team of agents</user_input>',
-				},
-				{
-					role: "assistant",
-					content: "Working on it.",
-				},
-				{
-					role: "user",
-					content: [
-						{
-							type: "text",
-							text: '<user_input mode="plan"><mode_notice>The user switched from act mode to plan mode before sending this message.</mode_notice>\ninspect repo</user_input>',
-						},
-					],
-				},
-			]),
+			serializeMessagesFile({
+				header: {},
+				messages: [
+					{
+						role: "user",
+						content:
+							'<user_input mode="act">spawn a team of agents</user_input>',
+					},
+					{
+						role: "assistant",
+						content: "Working on it.",
+					},
+					{
+						role: "user",
+						content: [
+							{
+								type: "text",
+								text: '<user_input mode="plan"><mode_notice>The user switched from act mode to plan mode before sending this message.</mode_notice>\ninspect repo</user_input>',
+							},
+						],
+					},
+				],
+			}),
 			"utf8",
 		);
 

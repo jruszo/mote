@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import type * as LlmsProviders from "@cline/llms";
+import { parseMessagesFile } from "@cline/shared";
 import type { HookEventPayload } from "../../hooks";
 import type { CoreSessionEvent } from "../../types/events";
 import type {
@@ -56,19 +57,11 @@ export async function readPersistedMessagesFile(
 	const path = messagesPath?.trim();
 	if (!path || !existsSync(path)) return [];
 	try {
-		const raw = (await readFile(path, "utf8")).trim();
-		if (!raw) return [];
-		const parsed = JSON.parse(raw) as unknown;
-		if (Array.isArray(parsed)) {
-			return parsed as LlmsProviders.MessageWithMetadata[];
-		}
-		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-			const messages = (parsed as { messages?: unknown }).messages;
-			if (Array.isArray(messages)) {
-				return messages as LlmsProviders.MessageWithMetadata[];
-			}
-		}
-		return [];
+		return (
+			parseMessagesFile<LlmsProviders.MessageWithMetadata>(
+				await readFile(path, "utf8"),
+			)?.messages ?? []
+		);
 	} catch {
 		return [];
 	}

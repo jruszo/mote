@@ -8,7 +8,10 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { resolveSessionDataDir } from "@cline/shared/storage";
+import {
+	messagesFilePath,
+	resolveSessionDataDir,
+} from "@cline/shared/storage";
 import type { JsonRecord } from "./types";
 
 // ---------------------------------------------------------------------------
@@ -47,7 +50,10 @@ export function sharedSessionArtifactPath(
 }
 
 export function sharedSessionMessagesPath(sessionId: string): string {
-	return sharedSessionArtifactPath(sessionId, "messages.json");
+	return messagesFilePath(
+		join(sharedSessionDataDir(), sessionId),
+		sessionId,
+	);
 }
 
 export function sharedSessionMessagesWritePath(sessionId: string): string {

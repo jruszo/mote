@@ -7,6 +7,7 @@ import {
 	unlinkSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
+import { messagesFilePath } from "@cline/shared/storage";
 import {
 	parseSubSessionId,
 	parseTeamTaskSubSessionId,
@@ -73,10 +74,7 @@ export class SessionArtifacts {
 	}
 
 	public sessionMessagesPath(sessionId: string): string {
-		return join(
-			this.sessionArtifactsDir(sessionId),
-			`${sessionId}.messages.json`,
-		);
+		return messagesFilePath(this.sessionArtifactsDir(sessionId), sessionId);
 	}
 
 	public sessionCompactionPath(sessionId: string): string {
@@ -139,7 +137,7 @@ export class SessionArtifacts {
 		const { rootSessionId, fileStem } = childArtifactFileStem(sessionId);
 		const dir = this.sessionArtifactsDir(rootSessionId);
 		return {
-			messagesPath: join(dir, `${fileStem}.messages.json`),
+			messagesPath: messagesFilePath(dir, fileStem),
 		};
 	}
 }

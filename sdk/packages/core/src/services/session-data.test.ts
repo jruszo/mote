@@ -6,8 +6,8 @@ import { withSessionHistoryOriginMetadata } from "../session/history-origin";
 import { makeSubSessionId } from "../session/models/session-graph";
 import type { SessionRow } from "../session/models/session-row";
 import {
-	buildMessagesFilePayload,
 	deriveTitleFromPrompt,
+	messagesFileHeaderFromContext,
 	resolveMessagesFileContext,
 	withLatestAssistantTurnMetadata,
 } from "./session-data";
@@ -103,13 +103,11 @@ describe("deriveTitleFromPrompt", () => {
 describe("messages file provenance", () => {
 	it("writes root source, session mode, and client version", () => {
 		const row = createSessionRow();
-		const payload = buildMessagesFilePayload({
-			updatedAt: row.updatedAt,
-			context: resolveMessagesFileContext(row),
-			messages: [],
-		});
+		const header = messagesFileHeaderFromContext(
+			resolveMessagesFileContext(row),
+		);
 
-		expect(payload).toMatchObject({
+		expect(header).toMatchObject({
 			agent: "lead",
 			sessionId: "root-session",
 			origin: {

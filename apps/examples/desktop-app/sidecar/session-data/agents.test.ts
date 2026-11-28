@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { serializeMessagesFile } from "@cline/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 type StoreRecord = {
@@ -45,7 +46,7 @@ let dir: string;
 
 function writeMessages(name: string, messages: unknown[]): string {
 	const path = join(dir, name);
-	writeFileSync(path, JSON.stringify({ messages }), "utf8");
+	writeFileSync(path, serializeMessagesFile({ header: {}, messages }), "utf8");
 	return path;
 }
 

@@ -43,7 +43,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { createAgentRuntime } from "@cline/agents";
 import type { AgentModel, AgentModelEvent } from "@cline/shared";
-import { createTool } from "@cline/shared";
+import { createTool, parseMessagesFile } from "@cline/shared";
 import { createContextCompactionPrepareTurn } from "../src/extensions/context/compaction";
 import { SessionRuntime } from "../src/runtime/orchestration/session-runtime-orchestrator";
 import type { SessionRow } from "../src/session/models/session-row";
@@ -144,7 +144,7 @@ function makeReport(page: number, chars: number): string {
 async function runOnce(options: BenchmarkOptions): Promise<RunMetrics> {
 	const root = await mkdtemp(join(tmpdir(), "mote-memory-benchmark-"));
 	const sessionId = "memory-benchmark";
-	const messagesPath = join(root, `${sessionId}.messages.json`);
+	const messagesPath = join(root, `${sessionId}.messages.jsonl`);
 	const row = {
 		sessionId,
 		source: "cli",
@@ -284,6 +284,15 @@ async function runOnce(options: BenchmarkOptions): Promise<RunMetrics> {
 	const persistedFileBytes = options.persist
 		? (await stat(messagesPath)).size
 		: 0;
+	if (options.persist) {
+		// Guard the measurement: the persisted transcript must round-trip.
+		const persisted = parseMessagesFile(await readFile(messagesPath, "utf8"));
+		if (persisted?.messages.length !== transcriptMessages) {
+			throw new Error(
+				`Persisted transcript has ${persisted?.messages.length ?? 0} messages; expected ${transcriptMessages}`,
+			);
+		}
+	}
 	await rm(root, { recursive: true, force: true });
 
 	const window = Math.max(1, Math.floor(turnDurations.length / 10));
