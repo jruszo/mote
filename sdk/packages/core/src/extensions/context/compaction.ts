@@ -309,18 +309,18 @@ export function createContextCompactionPrepareTurn(
 			(total: number, message) => total + estimateMessageTokens(message),
 			0,
 		);
-		const requestInputTokens = estimateRequestInputTokens({
+		// Estimate the request as its fixed overhead (system prompt + tools)
+		// plus the memoized per-message costs, instead of serializing the whole
+		// transcript into one string again on every turn.
+		const requestOverheadTokens = estimateRequestInputTokens({
 			systemPrompt: context.systemPrompt,
-			messages: context.apiMessages,
+			messages: [],
 			tools: context.tools,
 		});
+		const requestInputTokens = requestOverheadTokens + apiMessageTokens;
 		const messageInputTokens = context.messages.reduce(
 			(total: number, message) => total + estimateMessageTokens(message),
 			0,
-		);
-		const requestOverheadTokens = Math.max(
-			0,
-			requestInputTokens - apiMessageTokens,
 		);
 		const modelMaxInputTokens = resolveEffectiveMaxInputTokens({
 			maxInputTokens: context.model.info?.maxInputTokens,

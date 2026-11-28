@@ -211,13 +211,108 @@ export function serializeConversation(messages: MessageWithMetadata[]): string {
 	return messages.map(serializeMessage).join("\n\n").trim();
 }
 
+/** Upper bound on structural-cache entries kept per estimator. */
+const STRUCTURAL_ESTIMATE_CACHE_LIMIT = 20_000;
+const FINGERPRINT_MAX_DEPTH = 64;
+
+/**
+ * Cheap structural fingerprint of a message: mixes node types, key names,
+ * array lengths, string lengths and a few sampled characters per string. It
+ * walks nodes without copying string contents, so it costs far less than
+ * the `JSON.stringify` it guards. Any change that moves the serialized
+ * length (truncation, rewrites, new parts) changes the fingerprint.
+ */
+function structuralFingerprint(value: unknown): string {
+	let hash = 0x811c9dc5;
+	let size = 0;
+	const mix = (input: number): void => {
+		hash ^= input & 0xffffffff;
+		hash = Math.imul(hash, 0x01000193);
+	};
+	const visit = (node: unknown, depth: number): void => {
+		if (depth > FINGERPRINT_MAX_DEPTH) {
+			mix(0xdead);
+			return;
+		}
+		switch (typeof node) {
+			case "string": {
+				const length = node.length;
+				size += length;
+				mix(1);
+				mix(length);
+				if (length > 0) {
+					mix(node.charCodeAt(0));
+					mix(node.charCodeAt(length >> 1));
+					mix(node.charCodeAt(length - 1));
+				}
+				return;
+			}
+			case "number":
+				mix(2);
+				mix(node | 0);
+				mix(Math.round((node % 1) * 1e6));
+				return;
+			case "boolean":
+				mix(node ? 3 : 4);
+				return;
+			case "undefined":
+				mix(5);
+				return;
+			case "object": {
+				if (node === null) {
+					mix(6);
+					return;
+				}
+				if (Array.isArray(node)) {
+					mix(7);
+					mix(node.length);
+					for (const item of node) visit(item, depth + 1);
+					return;
+				}
+				mix(8);
+				for (const key of Object.keys(node)) {
+					mix(key.length);
+					mix(key.charCodeAt(0));
+					mix(key.charCodeAt(key.length - 1));
+					visit((node as Record<string, unknown>)[key], depth + 1);
+				}
+				return;
+			}
+			default:
+				mix(9);
+		}
+	};
+	visit(value, 0);
+	return `${(hash >>> 0).toString(36)}:${size}`;
+}
+
+/**
+ * Per-message token estimator, memoized two ways: by object identity, and,
+ * for messages with an id, by id plus a structural fingerprint. The second
+ * cache matters because the transcript is re-projected every turn (codec
+ * conversion, provider-request building), so the same logical message
+ * arrives as a fresh object each time and an identity-only cache would
+ * re-serialize the whole history on every turn.
+ */
 export function createTokenEstimator(): EstimateMessageTokens {
 	const cache = new WeakMap<object, number>();
+	const structural = new Map<string, number>();
 	return (message) => {
 		const ref = message as unknown as object;
 		const cached = cache.get(ref);
 		if (typeof cached === "number") {
 			return cached;
+		}
+		const id = typeof message.id === "string" ? message.id : undefined;
+		const structuralKey = id
+			? `${message.role}\u0000${id}\u0000${structuralFingerprint(message)}`
+			: undefined;
+		if (structuralKey) {
+			const hit = structural.get(structuralKey);
+			if (typeof hit === "number") {
+				cache.set(ref, hit);
+				return hit;
+			}
 		}
 		const { replacer, imageCount } = createImageAwareReplacer();
 		let serialized: string;
@@ -233,6 +328,14 @@ export function createTokenEstimator(): EstimateMessageTokens {
 		const value =
 			estimateTokens(serialized.length) + images * ESTIMATED_TOKENS_PER_IMAGE;
 		cache.set(ref, value);
+		if (structuralKey) {
+			if (structural.size >= STRUCTURAL_ESTIMATE_CACHE_LIMIT) {
+				// Map iteration is insertion-ordered: drop the oldest entry.
+				const oldest = structural.keys().next().value;
+				if (oldest !== undefined) structural.delete(oldest);
+			}
+			structural.set(structuralKey, value);
+		}
 		return value;
 	};
 }

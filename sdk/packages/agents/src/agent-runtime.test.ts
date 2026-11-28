@@ -3391,13 +3391,13 @@ describe("AgentRuntime", () => {
 		await runtime.run("Hi");
 
 		// Two chunks within a second report progress once.
-		expect(eventTypes.filter((type) => type === "tool-call-delta")).toHaveLength(
-			1,
-		);
+		expect(
+			eventTypes.filter((type) => type === "tool-call-delta"),
+		).toHaveLength(1);
 		const events = capture.mock.calls.map(([input]) => input);
-		expect(events.some((input) => input.event === "agent.tool-call-delta")).toBe(
-			false,
-		);
+		expect(
+			events.some((input) => input.event === "agent.tool-call-delta"),
+		).toBe(false);
 		expect(
 			events.find((input) => input.event === "agent.run-finished")?.properties,
 		).toEqual(expect.objectContaining({ maxIdleMs: 42, status: "completed" }));
@@ -5130,5 +5130,71 @@ describe("AgentRuntime sdk.error reporting", () => {
 			operation: "agent.run",
 			finishReason: "content-filter",
 		});
+	});
+});
+
+describe("AgentRuntime snapshot transcript", () => {
+	function createStreamingRuntime() {
+		const model = new ScriptedModel([
+			() => [
+				{ type: "text-delta", text: "first " },
+				{ type: "text-delta", text: "second" },
+				{ type: "finish", reason: "stop" },
+			],
+		]);
+		return new AgentRuntime({ model, agentId: "agent-1" });
+	}
+
+	it("keeps each event snapshot at its own point in time when read later", async () => {
+		const runtime = createStreamingRuntime();
+		const events: AgentRuntimeEvent[] = [];
+		runtime.subscribe((event) => events.push(event));
+
+		await runtime.run("hello");
+
+		const delta = events.find((event) => event.type === "assistant-text-delta");
+		const finished = events.find((event) => event.type === "run-finished");
+		expect(delta?.snapshot.messages.map((message) => message.role)).toEqual([
+			"user",
+		]);
+		expect(finished?.snapshot.messages.map((message) => message.role)).toEqual([
+			"user",
+			"assistant",
+		]);
+	});
+
+	it("isolates snapshot messages from runtime state and later reads", async () => {
+		const runtime = createStreamingRuntime();
+		await runtime.run("hello");
+
+		const snapshot = runtime.snapshot();
+		const first = snapshot.messages;
+		expect(snapshot.messages).toBe(first);
+		(first as AgentMessage[]).pop();
+		const firstPart = first[0]?.content[0] as { text?: string };
+		firstPart.text = "mutated";
+
+		const fresh = runtime.snapshot().messages;
+		expect(fresh).toHaveLength(2);
+		expect((fresh[0]?.content[0] as { text?: string }).text).toBe("hello");
+	});
+
+	it("includes messages when a snapshot is spread or serialized", async () => {
+		const runtime = createStreamingRuntime();
+		await runtime.run("hello");
+
+		const snapshot = runtime.snapshot();
+		expect({ ...snapshot }.messages).toHaveLength(2);
+		expect(JSON.parse(JSON.stringify(snapshot)).messages).toHaveLength(2);
+		expect(structuredClone(snapshot).messages).toHaveLength(2);
+	});
+
+	it("lets a consumer replace snapshot messages", async () => {
+		const runtime = createStreamingRuntime();
+		await runtime.run("hello");
+
+		const snapshot = runtime.snapshot();
+		snapshot.messages = [];
+		expect(snapshot.messages).toEqual([]);
 	});
 });

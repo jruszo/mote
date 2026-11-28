@@ -86,8 +86,23 @@ function sessionRowFromManifest(
 	};
 }
 
+interface PendingSessionMessageWrite {
+	messages: LlmsProviders.MessageWithMetadata[];
+	systemPrompt?: string;
+	waiters: Array<{
+		resolve: () => void;
+		reject: (error: unknown) => void;
+	}>;
+}
+
+interface SessionMessageWriteState {
+	/** Latest request that arrived while a write was in flight. */
+	next?: PendingSessionMessageWrite;
+}
+
 export class SessionManifestStore {
 	readonly artifacts: SessionArtifacts;
+	private readonly messageWrites = new Map<string, SessionMessageWriteState>();
 
 	constructor(
 		private readonly adapter: SessionPersistenceAdapter,
@@ -217,7 +232,69 @@ export class SessionManifestStore {
 		return adopted;
 	}
 
-	async persistSessionMessages(
+	/**
+	 * Persist the full transcript. Writes are coalesced per session: while one
+	 * write (and its upload) is in flight, later requests replace the pending
+	 * payload instead of queueing behind it, so a long run builds at most one
+	 * serialized transcript at a time and skips snapshots that a newer one
+	 * already supersedes. Each returned promise settles once a write carrying
+	 * that request's messages, or a newer set, has finished.
+	 */
+	persistSessionMessages(
+		sessionId: string,
+		messages: LlmsProviders.MessageWithMetadata[],
+		systemPrompt?: string,
+	): Promise<void> {
+		return new Promise<void>((resolve, reject) => {
+			const waiter = { resolve, reject };
+			const inFlight = this.messageWrites.get(sessionId);
+			if (inFlight) {
+				if (inFlight.next) {
+					inFlight.next.messages = messages;
+					inFlight.next.systemPrompt = systemPrompt;
+					inFlight.next.waiters.push(waiter);
+				} else {
+					inFlight.next = { messages, systemPrompt, waiters: [waiter] };
+				}
+				return;
+			}
+			const state: SessionMessageWriteState = {};
+			this.messageWrites.set(sessionId, state);
+			void this.drainMessageWrites(sessionId, state, {
+				messages,
+				systemPrompt,
+				waiters: [waiter],
+			});
+		});
+	}
+
+	private async drainMessageWrites(
+		sessionId: string,
+		state: SessionMessageWriteState,
+		first: PendingSessionMessageWrite,
+	): Promise<void> {
+		let job: PendingSessionMessageWrite | undefined = first;
+		try {
+			while (job) {
+				try {
+					await this.writeSessionMessages(
+						sessionId,
+						job.messages,
+						job.systemPrompt,
+					);
+					for (const waiter of job.waiters) waiter.resolve();
+				} catch (error) {
+					for (const waiter of job.waiters) waiter.reject(error);
+				}
+				job = state.next;
+				state.next = undefined;
+			}
+		} finally {
+			this.messageWrites.delete(sessionId);
+		}
+	}
+
+	private async writeSessionMessages(
 		sessionId: string,
 		messages: LlmsProviders.MessageWithMetadata[],
 		systemPrompt?: string,
@@ -233,7 +310,9 @@ export class SessionManifestStore {
 			messages: messages as StoredMessageWithMetadata[],
 			systemPrompt,
 		});
-		const contents = `${JSON.stringify(payload, null, 2)}\n`;
+		// No indentation: this file holds the whole transcript and is rewritten
+		// on every iteration, and pretty-printing inflates it by a third or more.
+		const contents = `${JSON.stringify(payload)}\n`;
 		mkdirSync(dirname(path), { recursive: true });
 		writeFileSync(path, contents, "utf8");
 		if (!this.messagesArtifactUploader) {

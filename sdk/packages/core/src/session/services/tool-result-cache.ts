@@ -8,7 +8,8 @@ export const TOOL_RESULT_CACHE_MISS =
 	"Cache not found. Make a new tool call for the latest result again if needed. DO NOT repeat side-effecting actions to recover output.";
 
 interface CachedResult {
-	text: string;
+	/** Eagerly stored text, or a renderer that builds it on read. */
+	text: string | (() => string);
 	bytes: number;
 	lastReadIteration: number;
 }
@@ -30,7 +31,29 @@ export class ToolResultCache {
 	) {}
 
 	store(toolCallId: string, text: string): string | undefined {
-		const bytes = Buffer.byteLength(text);
+		return this.storeEntry(toolCallId, text, Buffer.byteLength(text));
+	}
+
+	/**
+	 * Cache a result whose recovery text is rendered only when it is read.
+	 * The renderer should close over data that is already retained elsewhere
+	 * (the tool output kept in the transcript), so a cached entry costs no
+	 * second copy of the text. `bytes` is the size charged against the
+	 * cache budget.
+	 */
+	storeLazy(
+		toolCallId: string,
+		bytes: number,
+		render: () => string,
+	): string | undefined {
+		return this.storeEntry(toolCallId, render, bytes);
+	}
+
+	private storeEntry(
+		toolCallId: string,
+		text: CachedResult["text"],
+		bytes: number,
+	): string | undefined {
 		const previous = this.referencesByToolCall.get(toolCallId);
 		if (previous) this.remove(previous.id);
 		this.referencesByToolCall.delete(toolCallId);
@@ -69,7 +92,7 @@ export class ToolResultCache {
 		// Explicit reads refresh LRU order. Model projection calls only uriFor.
 		this.entries.delete(match[2]);
 		this.entries.set(match[2], entry);
-		return entry.text;
+		return typeof entry.text === "string" ? entry.text : entry.text();
 	}
 
 	advanceIteration(): void {

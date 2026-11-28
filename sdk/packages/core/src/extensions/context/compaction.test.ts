@@ -111,6 +111,62 @@ function assertBasicCompactionResult(
 }
 
 describe("createTokenEstimator", () => {
+	it("reuses the estimate for a re-created message with the same id and content", () => {
+		const estimateMessageTokens = createTokenEstimator();
+		const build = (): MessageWithMetadata => ({
+			id: "msg_1",
+			role: "user",
+			content: [{ type: "text", text: "a long tool transcript ".repeat(200) }],
+		});
+		const first = estimateMessageTokens(build());
+		const stringify = vi.spyOn(JSON, "stringify");
+		try {
+			expect(estimateMessageTokens(build())).toBe(first);
+			expect(stringify).not.toHaveBeenCalled();
+		} finally {
+			stringify.mockRestore();
+		}
+	});
+
+	it("re-estimates a message whose content changed under the same id", () => {
+		const estimateMessageTokens = createTokenEstimator();
+		const long = estimateMessageTokens({
+			id: "msg_1",
+			role: "user",
+			content: [{ type: "text", text: "x".repeat(3_000) }],
+		});
+		const truncated = estimateMessageTokens({
+			id: "msg_1",
+			role: "user",
+			content: [{ type: "text", text: "x".repeat(300) }],
+		});
+		expect(truncated).toBeLessThan(long);
+		expect(truncated).toBe(
+			Math.ceil(
+				JSON.stringify({
+					id: "msg_1",
+					role: "user",
+					content: [{ type: "text", text: "x".repeat(300) }],
+				}).length / 3,
+			),
+		);
+	});
+
+	it("does not share estimates between different ids", () => {
+		const estimateMessageTokens = createTokenEstimator();
+		const short = estimateMessageTokens({
+			id: "a",
+			role: "user",
+			content: "short",
+		});
+		const long = estimateMessageTokens({
+			id: "b",
+			role: "user",
+			content: "much longer content ".repeat(50),
+		});
+		expect(long).toBeGreaterThan(short);
+	});
+
 	it("does not treat cumulative request metrics as per-message token counts", () => {
 		const estimateMessageTokens = createTokenEstimator();
 		const message: MessageWithMetadata = {

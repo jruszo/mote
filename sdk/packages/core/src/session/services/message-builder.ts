@@ -43,6 +43,8 @@ export const DEFAULT_MAX_ASSISTANT_TOOL_MARKUP_CHARS = 12_000;
 // 64KB of reclaimable stale content buys the cache break; set to 0 for eager rewriting.
 export const DEFAULT_MIN_OUTDATED_REWRITE_BYTES = 65_536;
 const MIN_TOTAL_BUDGET_TOOL_RESULT_BYTES = 2_000;
+// Upper bound on source characters the truncation memo may key on.
+const TRUNCATION_MEMO_MAX_SOURCE_CHARS = 32 * 1024 * 1024;
 const MIN_TOTAL_BUDGET_ASSISTANT_TEXT_BYTES = 40_000;
 const REPEATED_TOOL_CALL_MARKUP_THRESHOLD = 8;
 export const MESSAGE_BUILDER_LIMIT_ENV = {
@@ -121,6 +123,12 @@ export class MessageBuilder {
 	private indexedMessageCount = 0;
 	private indexedTailRef: Message | undefined;
 	private readonly toolNameByIdCache = new Map<string, string>();
+	/** See {@link MessageBuilder.truncateMiddle}. */
+	private readonly truncationMemo = new Map<
+		string,
+		{ maxChars: number; value: string }
+	>();
+	private truncationMemoChars = 0;
 	private readonly readLocatorsByToolUseIdCache = new Map<
 		string,
 		ReadLocator[]
@@ -184,6 +192,8 @@ export class MessageBuilder {
 	resetConversationState(): void {
 		this.resetIndexes();
 		this.committedOutdatedRewrites.clear();
+		this.truncationMemo.clear();
+		this.truncationMemoChars = 0;
 	}
 
 	buildForApi(messages: Message[]): Message[] {
@@ -1194,7 +1204,36 @@ export class MessageBuilder {
 		text: string,
 		maxChars: number = this.maxToolResultChars,
 	): string {
-		return truncateMiddleByChars(text, maxChars, TRUNCATE_MARKER_DEFAULT);
+		if (text.length <= maxChars) {
+			return text;
+		}
+		// Every request re-projects the whole transcript, so each oversized
+		// result would be cut into a fresh copy on every turn. The source
+		// strings are stable across turns (the transcript keeps them), so the
+		// cut is memoized by source string and limit.
+		const cached = this.truncationMemo.get(text);
+		if (cached?.maxChars === maxChars) {
+			return cached.value;
+		}
+		const value = truncateMiddleByChars(
+			text,
+			maxChars,
+			TRUNCATE_MARKER_DEFAULT,
+		);
+		if (cached) {
+			this.truncationMemoChars -= text.length;
+		}
+		this.truncationMemo.set(text, { maxChars, value });
+		this.truncationMemoChars += text.length;
+		// Keys are usually retained by the transcript anyway; the budget only
+		// bounds what the memo could keep alive after history is dropped.
+		while (this.truncationMemoChars > TRUNCATION_MEMO_MAX_SOURCE_CHARS) {
+			const oldest = this.truncationMemo.keys().next().value;
+			if (oldest === undefined) break;
+			this.truncationMemo.delete(oldest);
+			this.truncationMemoChars -= oldest.length;
+		}
+		return value;
 	}
 
 	private truncateAssistantText(text: string): string {

@@ -20,5 +20,22 @@ export function toPersistedToolResultContent(
 	}
 	// Keep this identical to the canonical AgentMessage codec. Undefined and
 	// circular values intentionally retain that codec's existing behavior.
-	return JSON.stringify(output) as ToolResultContent["content"];
+	if (output === null || typeof output !== "object") {
+		return JSON.stringify(output) as ToolResultContent["content"];
+	}
+	// The transcript is re-encoded on every message and every turn, so an
+	// object output would otherwise be re-serialized into a fresh copy each
+	// time. Tool outputs are not mutated once produced, so the serialized
+	// form can be shared for as long as the output object itself is alive.
+	const cached = serializedOutputs.get(output);
+	if (cached !== undefined) {
+		return cached as ToolResultContent["content"];
+	}
+	const serialized = JSON.stringify(output);
+	if (typeof serialized === "string") {
+		serializedOutputs.set(output, serialized);
+	}
+	return serialized as ToolResultContent["content"];
 }
+
+const serializedOutputs = new WeakMap<object, string>();

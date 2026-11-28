@@ -108,3 +108,27 @@ describe("session memory result cache", () => {
 		expect(() => cache.read(current)).toThrow(TOOL_RESULT_CACHE_MISS);
 	});
 });
+
+describe("lazy tool result cache entries", () => {
+	it("renders recovery text only when the entry is read", () => {
+		const cache = new ToolResultCache("session-lazy");
+		let renders = 0;
+		const uri = cache.storeLazy("call_1", 1_024, () => {
+			renders++;
+			return "rendered recovery";
+		});
+		expect(uri).toBeDefined();
+		expect(renders).toBe(0);
+		expect(cache.read(uri ?? "")).toBe("rendered recovery");
+		expect(renders).toBe(1);
+	});
+
+	it("charges the declared size against the budget and evicts the oldest", () => {
+		const cache = new ToolResultCache("session-lazy", 100);
+		const first = cache.storeLazy("call_1", 60, () => "first");
+		const second = cache.storeLazy("call_2", 60, () => "second");
+		expect(() => cache.read(first ?? "")).toThrow(TOOL_RESULT_CACHE_MISS);
+		expect(cache.read(second ?? "")).toBe("second");
+		expect(cache.storeLazy("call_3", 101, () => "too big")).toBeUndefined();
+	});
+});

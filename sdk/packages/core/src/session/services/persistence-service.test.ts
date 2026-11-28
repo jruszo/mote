@@ -60,6 +60,42 @@ describe("UnifiedSessionPersistenceService", () => {
 		}
 	});
 
+	it("coalesces overlapping message writes and keeps the newest transcript", async () => {
+		const sessionsDir = mkdtempSync(join(tmpdir(), "coalesced-messages-"));
+		tempDirs.push(sessionsDir);
+		const service = new FileSessionService(sessionsDir);
+		const sessionId = "coalesced-writes";
+		const artifacts = await createRootSession(service, sessionId, "hello");
+
+		const writes = [1, 2, 3, 4].map((count) =>
+			service.persistSessionMessages(
+				sessionId,
+				Array.from({ length: count }, (_, index) => ({
+					role: "user" as const,
+					content: `message ${index + 1}`,
+				})),
+			),
+		);
+		await Promise.all(writes);
+
+		const contents = readFileSync(artifacts.messagesPath, "utf8");
+		const payload = JSON.parse(contents) as { messages?: unknown[] };
+		expect(payload.messages).toHaveLength(4);
+		// Written compactly: the transcript is not pretty-printed.
+		expect(contents.trimEnd()).not.toContain("\n");
+
+		await service.persistSessionMessages(sessionId, [
+			{ role: "user", content: "after the burst" },
+		]);
+		expect(
+			(
+				JSON.parse(readFileSync(artifacts.messagesPath, "utf8")) as {
+					messages?: unknown[];
+				}
+			).messages,
+		).toHaveLength(1);
+	});
+
 	it("does not allocate a session while rejecting messages for an unknown id", async () => {
 		const sessionsDir = mkdtempSync(
 			join(tmpdir(), "unknown-session-messages-"),
@@ -743,7 +779,7 @@ describe("UnifiedSessionPersistenceService", () => {
 				expect.objectContaining({
 					sessionId,
 					path: expect.stringContaining(`${sessionId}.messages.json`),
-					contents: expect.stringContaining('"role": "user"'),
+					contents: expect.stringContaining('"role":"user"'),
 					row: expect.objectContaining({
 						sessionId,
 						metadata: expect.objectContaining({

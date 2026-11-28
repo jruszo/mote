@@ -1215,9 +1215,15 @@ export class SessionRuntime {
 						typeof previewText === "string" &&
 						previewText.length > this.maxCachedResultChars
 					) {
-						const { text } = prepareToolResultRecovery(result.output);
-						if (typeof text === "string")
-							this.toolResultCache.store(ctx.toolCall.toolCallId, text);
+						// The full output stays in the transcript, so the cache keeps a
+						// reference and renders the YAML recovery copy only when it is
+						// read, instead of holding a second copy of every large result.
+						const output = result.output;
+						this.toolResultCache.storeLazy(
+							ctx.toolCall.toolCallId,
+							Buffer.byteLength(previewText),
+							() => prepareToolResultRecovery(output).text ?? "",
+						);
 					}
 				}
 				return control;

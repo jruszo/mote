@@ -2379,3 +2379,48 @@ describe("MessageBuilder read-result cap", () => {
 		expect(sent).toBe(TOOL_CAPPED_READ);
 	});
 });
+
+describe("MessageBuilder truncation memo", () => {
+	const buildTranscript = (output: string): Message[] => [
+		{ role: "user", content: [{ type: "text", text: "run it" }] },
+		{
+			role: "assistant",
+			content: [
+				{ type: "tool_use", id: "tool_1", name: "run_commands", input: {} },
+			],
+		},
+		{
+			role: "user",
+			content: [
+				{
+					type: "tool_result",
+					tool_use_id: "tool_1",
+					name: "run_commands",
+					content: output,
+				},
+			],
+		},
+	];
+	const resultText = (messages: Message[]): unknown => {
+		const block = (messages[2]?.content as ToolResultContent[])[0];
+		return block?.content;
+	};
+
+	it("reuses the same truncated string when the transcript is re-projected", () => {
+		const builder = new MessageBuilder();
+		const output = "line of command output\n".repeat(2_000);
+		const first = resultText(builder.buildForApi(buildTranscript(output)));
+		const second = resultText(builder.buildForApi(buildTranscript(output)));
+		expect(typeof first).toBe("string");
+		expect((first as string).length).toBeLessThan(output.length);
+		expect(second).toBe(first);
+	});
+
+	it("does not truncate results that fit the limit", () => {
+		const builder = new MessageBuilder();
+		const output = "short output";
+		expect(resultText(builder.buildForApi(buildTranscript(output)))).toBe(
+			output,
+		);
+	});
+});

@@ -563,6 +563,14 @@ export class AgentRuntime {
 	 * providers that require them first in the following turn.
 	 */
 	private pendingHookContexts: string[] = [];
+	/** See {@link AgentRuntime.currentMessageList}. */
+	private messageListView:
+		| {
+				source: AgentMessage[];
+				length: number;
+				items: readonly AgentMessage[];
+		  }
+		| undefined;
 	private readonly state = {
 		agentId: "",
 		agentRole: undefined as string | undefined,
@@ -702,7 +710,7 @@ export class AgentRuntime {
 	}
 
 	snapshot(): AgentRuntimeStateSnapshot {
-		return {
+		const snapshot = {
 			agentId: this.state.agentId,
 			agentRole: this.state.agentRole,
 			parentAgentId: this.state.parentAgentId,
@@ -710,12 +718,47 @@ export class AgentRuntime {
 			runId: this.state.runId,
 			status: this.state.status,
 			iteration: this.state.iteration,
-			messages: cloneMessages(this.state.messages),
+			messages: [] as readonly AgentMessage[],
 			pendingToolCalls: [...this.state.pendingToolCalls],
 			usage: cloneUsage(this.state.usage),
 			lastError: this.state.lastError,
 			lastErrorClass: this.state.lastErrorClass,
 		};
+		// Snapshots ride on every event, including per-token stream deltas, and
+		// most listeners never read the transcript. Capture the current message
+		// list (shared while it is unchanged) and clone it only on first read,
+		// so the transcript is not copied once per streamed token.
+		const source = this.currentMessageList();
+		let cloned: AgentMessage[] | undefined;
+		Object.defineProperty(snapshot, "messages", {
+			enumerable: true,
+			configurable: true,
+			get: () => {
+				cloned ??= cloneMessages(source);
+				return cloned;
+			},
+			set: (value: AgentMessage[]) => {
+				cloned = value;
+			},
+		});
+		return snapshot;
+	}
+
+	/**
+	 * Point-in-time copy of the message list, reused until the list changes.
+	 * Messages are never mutated after they enter `state.messages`; the list
+	 * changes only by push, splice-insert or reassignment, so array identity
+	 * plus length identifies a version.
+	 */
+	private currentMessageList(): readonly AgentMessage[] {
+		const source = this.state.messages;
+		const cached = this.messageListView;
+		if (cached && cached.source === source && cached.length === source.length) {
+			return cached.items;
+		}
+		const items = source.slice();
+		this.messageListView = { source, length: source.length, items };
+		return items;
 	}
 
 	private async ensureInitialized(): Promise<void> {
@@ -2317,8 +2360,7 @@ export class AgentRuntime {
 
 		let next = request;
 		if (result.messages) {
-			const preparedMessages = cloneMessages(result.messages);
-			next = { ...next, messages: cloneMessages(preparedMessages) };
+			next = { ...next, messages: cloneMessages(result.messages) };
 		}
 		if (result.systemPrompt !== undefined) {
 			next = { ...next, systemPrompt: result.systemPrompt };
@@ -2714,9 +2756,11 @@ export class AgentRuntime {
 	}
 
 	private findLastAssistantMessage(): AgentMessage | undefined {
-		return [...this.state.messages]
-			.reverse()
-			.find((message) => message.role === "assistant");
+		const messages = this.state.messages;
+		for (let index = messages.length - 1; index >= 0; index--) {
+			if (messages[index]?.role === "assistant") return messages[index];
+		}
+		return undefined;
 	}
 
 	private throwIfAborted(): void {
