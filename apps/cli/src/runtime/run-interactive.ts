@@ -504,7 +504,10 @@ export async function runInteractive(
 		? async () => {
 				try {
 					await sessionRuntime.ensureReady();
-					const { messages } = await sessionRuntime.readCurrentMessages();
+					// The TUI shows the whole history; the session itself holds
+					// only the active context.
+					const { messages } =
+						await sessionRuntime.readCurrentMessages("history");
 					const usage = await sessionRuntime.getAccumulatedUsage({
 						inputTokens: 0,
 						outputTokens: 0,

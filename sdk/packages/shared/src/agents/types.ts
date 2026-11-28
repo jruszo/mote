@@ -632,6 +632,24 @@ export interface AgentPrepareTurnContext {
 export interface AgentPrepareTurnResult {
 	messages?: MessageWithMetadata[];
 	systemPrompt?: string;
+	/**
+	 * Set when `messages` is a compaction of the transcript rather than a
+	 * projection for this request only: the runtime makes them its
+	 * transcript, and `onTranscriptCompacted` is called to persist it.
+	 */
+	replaceTranscript?: boolean;
+}
+
+/** A compaction that replaced the session transcript; see `onTranscriptCompacted`. */
+export interface AgentTranscriptCompaction {
+	/**
+	 * The transcript being replaced (display-only entries included), which
+	 * the host keeps as history.
+	 */
+	messages: MessageWithMetadata[];
+	/** The compacted transcript that replaces it. */
+	compacted: MessageWithMetadata[];
+	systemPrompt?: string;
 }
 
 // =============================================================================
@@ -855,9 +873,9 @@ export interface AgentConfig {
 	/**
 	 * Optional request projection hook invoked before each model call.
 	 *
-	 * Returned messages affect only the provider request for the current call.
-	 * They do not replace the canonical runtime transcript, are not persisted as
-	 * session history, and are not reflected in AgentRunResult.messages.
+	 * Returned messages affect only the provider request for the current call,
+	 * unless the result sets `replaceTranscript` (compaction): then they become
+	 * the transcript, and `onTranscriptCompacted` persists the change.
 	 *
 	 * Hosts that need durable redaction or normalization must apply it before a
 	 * message enters the canonical transcript.
@@ -868,6 +886,14 @@ export interface AgentConfig {
 		| Promise<AgentPrepareTurnResult | undefined>
 		| AgentPrepareTurnResult
 		| undefined;
+	/**
+	 * Called, and awaited before the model call, when `prepareTurn` replaces
+	 * the transcript. Hosts record the compaction so history keeps the
+	 * replaced messages and a resumed session starts from `compacted`.
+	 */
+	onTranscriptCompacted?: (
+		compaction: AgentTranscriptCompaction,
+	) => Promise<void> | void;
 	/**
 	 * Optional Telemetry service for emitting structured events about agent execution to configured telemetry backends.
 	 */

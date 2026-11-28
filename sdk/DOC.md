@@ -83,11 +83,21 @@ host presentation.
 
 ## Starting a runtime from saved Hub history
 
-`session.resume` starts a runtime for a saved `sessionConfig.sessionId`. It accepts the execution configuration used by `session.create`, but reads conversation history on the Hub instead of requiring `initialMessages`. It prefers the live conversation when available and otherwise reads persisted history. Startup, replies, and session events use the existing `session.create` path.
+`session.resume` starts a runtime for a saved `sessionConfig.sessionId`. It accepts the execution configuration used by `session.create`, but reads the conversation on the Hub instead of requiring `initialMessages`. It prefers the live conversation when available and otherwise reads the persisted active context (see below). Startup, replies, and session events use the existing `session.create` path.
 
 A missing ID returns `invalid_resume`, a missing session returns `session_not_found`, and empty history returns `session_messages_not_found`. These errors do not start a runtime. `session.create` remains unchanged, including empty context when `initialMessages` is omitted.
 
-Only `unsupported_command` permits falling back to `session.messages` followed by `session.create` with explicit history.
+Only `unsupported_command` permits falling back to `session.messages` (with `view: "active"`) followed by `session.create` with explicit messages.
+
+## Session transcripts: history and active context
+
+A session holds only its active context in memory: the messages the next model request is built from. After a compaction, that is the compacted context plus what followed it. The transcript file keeps the whole history.
+
+- `readMessages(sessionId)` (hub `session.messages`) returns the history: every message as produced, for display, export and search.
+- `readMessages(sessionId, { view: "active" })` returns the active context. Seed a session that continues the conversation (resume, restart, fork) with this, never with the history.
+- `readLiveMessages(sessionId)` returns the active context, preferring the resident session's in-memory messages. `readLiveMessages(sessionId, { view: "history" })` returns the history plus resident messages not persisted yet, for mapping visible messages to their position.
+- `applySessionCompaction(sessionId, { messages, systemPrompt? })` (hub `session.compaction.apply`) replaces the active context with a compaction of it (manual `/compact`). It returns `updated: false` while a turn is running.
+- A `prepareTurn` result with `replaceTranscript: true` makes its messages the transcript; Core's compaction sets it, and `onTranscriptCompacted` records the cut before the model call.
 
 ## Cloud sessions (experimental)
 

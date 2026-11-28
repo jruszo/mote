@@ -16,9 +16,9 @@ export type ForkSessionResult = {
 	forkedFromSessionId: string;
 	newSessionId: string;
 	/**
-	 * Present when the source session had valid compaction state that was
-	 * re-anchored onto the forked session, so the UI can surface why the
-	 * next request is smaller than the canonical history.
+	 * Present when the source session had been compacted, so the fork
+	 * continues from the compacted context: the UI can surface why the next
+	 * request is smaller than the saved history.
 	 */
 	carriedWorkingContext?: {
 		workingContextMessages: number;

@@ -22,7 +22,6 @@ import type {
 	RuntimeSessionConfig,
 	SessionConnectionUpdate,
 } from "../../../runtime/host/runtime-host";
-import { parseSessionCompactionState } from "../../../session/models/session-compaction";
 import {
 	SessionVersioningError,
 	SessionVersioningService,
@@ -308,7 +307,7 @@ export async function handleSessionResume(
 	}
 	const initialMessages = await (ctx.sessionHost.readLiveSessionMessages
 		? ctx.sessionHost.readLiveSessionMessages(sessionId)
-		: ctx.sessionHost.readSessionMessages(sessionId));
+		: ctx.sessionHost.readSessionMessages(sessionId, { view: "active" }));
 	if (initialMessages.length === 0) {
 		return errorReply(
 			envelope,
@@ -358,9 +357,6 @@ export async function handleSessionCreate(
 			: {};
 	const clientContext = readHubClientContext(runtimeOptions.clientContext);
 	const userContext = readHubUserContext(runtimeOptions.userContext);
-	const initialCompactionState = parseSessionCompactionState(
-		payload.initialCompactionState,
-	);
 	if (typeof sessionConfig?.mode === "string") {
 		metadata.mode = sessionConfig.mode;
 	} else if (typeof runtimeOptions.mode === "string") {
@@ -457,7 +453,6 @@ export async function handleSessionCreate(
 		initialMessages: Array.isArray(payload.initialMessages)
 			? (payload.initialMessages as never[])
 			: undefined,
-		initialCompactionState,
 		localRuntime: {
 			modelCatalogDefaults: {
 				loadLatestOnInit: true,
@@ -681,9 +676,6 @@ export async function handleSessionRestore(
 				: {};
 		const clientContext = readHubClientContext(runtimeOptions.clientContext);
 		const userContext = readHubUserContext(runtimeOptions.userContext);
-		const initialCompactionState = parseSessionCompactionState(
-			payload.initialCompactionState,
-		);
 		const metadata =
 			payload.metadata && typeof payload.metadata === "object"
 				? JSON.parse(JSON.stringify(payload.metadata))
@@ -779,7 +771,6 @@ export async function handleSessionRestore(
 						restoredCheckpointRunCount: checkpointRunCount,
 					},
 					initialMessages: context.initialMessages,
-					initialCompactionState,
 					localRuntime: {
 						modelCatalogDefaults: {
 							loadLatestOnInit: true,
@@ -1072,42 +1063,10 @@ export async function handleSessionMessages(
 			`Unknown session: ${sessionId}`,
 		);
 	}
-	const messages = await ctx.sessionHost.readSessionMessages(sessionId);
-	return okReply(envelope, { sessionId, messages });
-}
-
-export async function handleSessionCompactionGet(
-	ctx: HubTransportContext,
-	envelope: HubCommandEnvelope,
-): Promise<HubReplyEnvelope> {
-	const sessionId = extractSessionId(envelope);
-	if (!sessionId) {
-		return errorReply(
-			envelope,
-			"invalid_session_id",
-			"session.compaction.get requires a session id",
-		);
-	}
-	const session = await readHubSessionRecord(ctx, sessionId);
-	if (!session) {
-		return errorReply(
-			envelope,
-			"session_not_found",
-			`Unknown session: ${sessionId}`,
-		);
-	}
-	const clientId = envelope.clientId?.trim() || "hub-client";
-	const unauthorized = authorizeSessionCompactionAccess({
-		sessionId,
-		ctx,
-		clientId,
-		envelope,
+	const messages = await ctx.sessionHost.readSessionMessages(sessionId, {
+		view: envelope.payload?.view === "active" ? "active" : "history",
 	});
-	if (unauthorized) {
-		return unauthorized;
-	}
-	const state = await ctx.sessionHost.readSessionCompactionState(sessionId);
-	return okReply(envelope, { sessionId, state });
+	return okReply(envelope, { sessionId, messages });
 }
 
 export async function handleSessionList(
@@ -1215,7 +1174,7 @@ export async function handleSessionUpdateConnection(
 	return okReply(envelope, { sessionId, updated: true });
 }
 
-export async function handleSessionCompactionUpdate(
+export async function handleSessionCompactionApply(
 	ctx: HubTransportContext,
 	envelope: HubCommandEnvelope,
 ): Promise<HubReplyEnvelope> {
@@ -1224,7 +1183,7 @@ export async function handleSessionCompactionUpdate(
 		return errorReply(
 			envelope,
 			"invalid_session_id",
-			"session.compaction.update requires a session id",
+			"session.compaction.apply requires a session id",
 		);
 	}
 	const clientId = envelope.clientId?.trim() || "hub-client";
@@ -1249,18 +1208,19 @@ export async function handleSessionCompactionUpdate(
 		envelope.payload && typeof envelope.payload === "object"
 			? envelope.payload
 			: {};
-	const state = parseSessionCompactionState(payload.state);
-	if (!state) {
+	if (!Array.isArray(payload.messages) || payload.messages.length === 0) {
 		return errorReply(
 			envelope,
-			"invalid_compaction_state",
-			"session.compaction.update requires a valid compaction state",
+			"invalid_compaction",
+			"session.compaction.apply requires the compacted messages",
 		);
 	}
-	const updated = await ctx.sessionHost.updateSessionCompactionState(
-		sessionId,
-		state,
-	);
+	const updated = await ctx.sessionHost.applySessionCompaction(sessionId, {
+		messages: payload.messages as never[],
+		...(typeof payload.systemPrompt === "string"
+			? { systemPrompt: payload.systemPrompt }
+			: {}),
+	});
 	const [updatedSession, snapshot] = updated.updated
 		? await Promise.all([
 				readHubSessionRecord(ctx, sessionId),

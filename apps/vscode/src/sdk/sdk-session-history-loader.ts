@@ -1,6 +1,6 @@
 import { Logger } from "@/shared/services/Logger"
 import { sanitizeInitialMessagesForSessionStart } from "./initial-message-sanitizer"
-import { readCurrentMessages, type SdkInitialMessages, type SdkSessionHost } from "./session-host"
+import { readCurrentContext, type SdkInitialMessages, type SdkSessionHost } from "./session-host"
 
 export class SdkSessionHistoryLoader {
 	async loadInitialMessages(sessionHost: SdkSessionHost, taskId: string): Promise<SdkInitialMessages | undefined> {
@@ -8,7 +8,7 @@ export class SdkSessionHistoryLoader {
 			// A rebuild right after aborting a turn (e.g. a plan/act mode switch
 			// mid-approval) would read an empty persisted transcript and drop
 			// the task context, so read the current conversation.
-			const sdkMessages = await readCurrentMessages(sessionHost, taskId)
+			const sdkMessages = await readCurrentContext(sessionHost, taskId)
 			if (sdkMessages.length > 0) {
 				const sanitizedMessages = sanitizeInitialMessagesForSessionStart(sdkMessages)
 				if (sanitizedMessages !== sdkMessages) {

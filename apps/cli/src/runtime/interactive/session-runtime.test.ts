@@ -1,5 +1,4 @@
 import {
-	createSessionCompactionState,
 	type ProviderSettingsManager,
 	type SessionManifest,
 	SessionNotFoundError,
@@ -152,8 +151,7 @@ function makeManager() {
 		dispose: vi.fn(),
 		get: vi.fn(),
 		readMessages: vi.fn(async (): Promise<Message[]> => []),
-		readSessionCompactionState: vi.fn().mockResolvedValue(undefined),
-		updateSessionCompactionState: vi.fn(),
+		applySessionCompaction: vi.fn(),
 		readTranscript: vi.fn(),
 		ingestHookEvent: vi.fn(),
 		subscribe: vi.fn(),
@@ -302,19 +300,15 @@ describe("createInteractiveSessionRuntime", () => {
 		expect(createCliCoreMock).toHaveBeenCalledTimes(1);
 	});
 
-	it("manual compact updates the active session sidecar without restarting", async () => {
+	it("manual compact applies the compacted context without restarting", async () => {
 		const sessionId = "sess-active";
 		const messages = [
 			{ id: "u1", role: "user" as const, content: "hello" },
 			{ id: "a1", role: "assistant" as const, content: "world" },
 		];
-		const compactionState = createSessionCompactionState({
-			sourceMessages: messages,
-			compactedMessages: [
-				{ id: "summary", role: "user" as const, content: "summary" },
-			],
-			updatedAt: "2026-01-01T00:00:00.000Z",
-		});
+		const compacted = [
+			{ id: "summary", role: "user" as const, content: "summary" },
+		];
 		const manager = {
 			start: vi.fn().mockResolvedValue({
 				sessionId,
@@ -323,9 +317,7 @@ describe("createInteractiveSessionRuntime", () => {
 				messagesPath: "/tmp/session.messages.json",
 			}),
 			readMessages: vi.fn().mockResolvedValue(messages),
-			updateSessionCompactionState: vi
-				.fn()
-				.mockResolvedValue({ updated: true }),
+			applySessionCompaction: vi.fn().mockResolvedValue({ updated: true }),
 			stop: vi.fn().mockResolvedValue(undefined),
 			dispose: vi.fn().mockResolvedValue(undefined),
 			ingestHookEvent: vi.fn().mockResolvedValue(undefined),
@@ -337,9 +329,7 @@ describe("createInteractiveSessionRuntime", () => {
 		};
 		createCliCoreMock.mockResolvedValue(manager);
 		compactInteractiveMessagesMock.mockResolvedValue({
-			compacted: true,
-			canonicalMessages: messages,
-			compactionState,
+			compaction: { messages: compacted },
 		});
 		const { createInteractiveSessionRuntime } = await importRuntime();
 		const runtime = createInteractiveSessionRuntime({
@@ -363,12 +353,15 @@ describe("createInteractiveSessionRuntime", () => {
 		expect(result).toEqual({
 			messagesBefore: messages.length,
 			messagesAfter: messages.length,
-			workingContextMessagesAfter: compactionState.messages.length,
+			workingContextMessagesAfter: compacted.length,
 			compacted: true,
 		});
 		expect(manager.start).toHaveBeenCalledTimes(1);
 		expect(manager.stop).not.toHaveBeenCalled();
-		expect(manager.readMessages).toHaveBeenCalledWith(sessionId);
+		// Compacts the active context; the history only sizes the notice.
+		expect(manager.readMessages).toHaveBeenCalledWith(sessionId, {
+			view: "active",
+		});
 		expect(compactInteractiveMessagesMock).toHaveBeenCalledWith({
 			config: expect.objectContaining({
 				providerId: "anthropic",
@@ -381,10 +374,9 @@ describe("createInteractiveSessionRuntime", () => {
 			messages,
 			abortSignal: expect.any(AbortSignal),
 		});
-		expect(manager.updateSessionCompactionState).toHaveBeenCalledWith(
-			sessionId,
-			compactionState,
-		);
+		expect(manager.applySessionCompaction).toHaveBeenCalledWith(sessionId, {
+			messages: compacted,
+		});
 		expect(runtime.getActiveSessionId()).toBe(sessionId);
 	});
 
@@ -399,9 +391,7 @@ describe("createInteractiveSessionRuntime", () => {
 				messagesPath: "/tmp/session.messages.json",
 			}),
 			readMessages: vi.fn().mockResolvedValue(messages),
-			updateSessionCompactionState: vi
-				.fn()
-				.mockResolvedValue({ updated: true }),
+			applySessionCompaction: vi.fn().mockResolvedValue({ updated: true }),
 			stop: vi.fn().mockResolvedValue(undefined),
 			dispose: vi.fn().mockResolvedValue(undefined),
 			ingestHookEvent: vi.fn().mockResolvedValue(undefined),
@@ -436,9 +426,11 @@ describe("createInteractiveSessionRuntime", () => {
 		await expect(runtime.compactCurrentSession()).rejects.toThrow(
 			"Cannot compact while the current turn is running",
 		);
-		expect(manager.readMessages).toHaveBeenCalledWith(sessionId);
+		expect(manager.readMessages).toHaveBeenCalledWith(sessionId, {
+			view: "active",
+		});
 		expect(compactInteractiveMessagesMock).not.toHaveBeenCalled();
-		expect(manager.updateSessionCompactionState).not.toHaveBeenCalled();
+		expect(manager.applySessionCompaction).not.toHaveBeenCalled();
 	});
 
 	it("rejects manual compact when compaction is disabled", async () => {
@@ -453,35 +445,18 @@ describe("createInteractiveSessionRuntime", () => {
 			"compaction is off",
 		);
 		expect(compactInteractiveMessagesMock).not.toHaveBeenCalled();
-		expect(manager.updateSessionCompactionState).not.toHaveBeenCalled();
+		expect(manager.applySessionCompaction).not.toHaveBeenCalled();
 	});
 
-	it("carries compacted working context across mode-switch restarts", async () => {
+	it("continues from the active context across mode-switch restarts", async () => {
 		const firstSessionId = "sess-mode-before";
 		const secondSessionId = "sess-mode-after";
-		const prefixMessage = {
-			id: "u1",
-			role: "user" as const,
-			content: "large original",
-		};
-		const tailMessage = {
-			id: "u2",
-			role: "user" as const,
-			content: "new canonical tail",
-		};
-		const messages = [prefixMessage, tailMessage];
-		const summaryMessage = {
-			id: "summary",
-			role: "user" as const,
-			content: "summary",
-		};
-		const compactionState = createSessionCompactionState({
-			sourceMessages: [prefixMessage],
-			compactedMessages: [summaryMessage],
-			conversationId: firstSessionId,
-			systemPrompt: "compacted system",
-			updatedAt: "2026-01-01T00:00:00.000Z",
-		});
+		// The active context after an earlier compaction: its summary plus
+		// what followed it.
+		const activeContext = [
+			{ id: "summary", role: "user" as const, content: "summary" },
+			{ id: "u2", role: "user" as const, content: "new canonical tail" },
+		];
 		const manager = {
 			start: vi
 				.fn()
@@ -497,11 +472,8 @@ describe("createInteractiveSessionRuntime", () => {
 					manifestPath: "/tmp/session-after.json",
 					messagesPath: "/tmp/session-after.messages.json",
 				}),
-			readMessages: vi.fn().mockResolvedValue(messages),
-			readSessionCompactionState: vi.fn().mockResolvedValue(compactionState),
-			updateSessionCompactionState: vi
-				.fn()
-				.mockResolvedValue({ updated: true }),
+			readMessages: vi.fn().mockResolvedValue(activeContext),
+			applySessionCompaction: vi.fn().mockResolvedValue({ updated: true }),
 			stop: vi.fn().mockResolvedValue(undefined),
 			dispose: vi.fn().mockResolvedValue(undefined),
 			ingestHookEvent: vi.fn().mockResolvedValue(undefined),
@@ -531,24 +503,14 @@ describe("createInteractiveSessionRuntime", () => {
 		await runtime.ensureReady();
 		await runtime.applyMode("plan");
 
-		expect(manager.readMessages).toHaveBeenCalledWith(firstSessionId);
-		expect(manager.readSessionCompactionState).toHaveBeenCalledWith(
-			firstSessionId,
-		);
+		expect(manager.readMessages).toHaveBeenCalledWith(firstSessionId, {
+			view: "active",
+		});
 		expect(manager.stop).toHaveBeenCalledWith(firstSessionId);
 		const restartInput = manager.start.mock.calls[1]?.[0];
-		expect(restartInput).toMatchObject({
-			initialMessages: messages,
-			initialCompactionState: expect.objectContaining({
-				source_message_count: messages.length,
-				messages: [summaryMessage, tailMessage],
-				system_prompt: "compacted system",
-			}),
-		});
-		expect(restartInput.initialCompactionState).not.toHaveProperty(
-			"conversation_id",
-		);
-		expect(manager.updateSessionCompactionState).not.toHaveBeenCalled();
+		expect(restartInput).toMatchObject({ initialMessages: activeContext });
+		expect(restartInput).not.toHaveProperty("initialCompactionState");
+		expect(manager.applySessionCompaction).not.toHaveBeenCalled();
 		expect(runtime.getActiveSessionId()).toBe(secondSessionId);
 	});
 
@@ -566,8 +528,7 @@ describe("createInteractiveSessionRuntime", () => {
 				};
 			}),
 			readMessages: vi.fn().mockResolvedValue([]),
-			readSessionCompactionState: vi.fn().mockResolvedValue(undefined),
-			updateSessionCompactionState: vi.fn(),
+			applySessionCompaction: vi.fn(),
 			stop: vi.fn().mockResolvedValue(undefined),
 			dispose: vi.fn().mockResolvedValue(undefined),
 			ingestHookEvent: vi.fn().mockResolvedValue(undefined),
@@ -728,8 +689,7 @@ describe("createInteractiveSessionRuntime", () => {
 				};
 			}),
 			readMessages: vi.fn().mockResolvedValue([]),
-			readSessionCompactionState: vi.fn().mockResolvedValue(undefined),
-			updateSessionCompactionState: vi.fn(),
+			applySessionCompaction: vi.fn(),
 			stop: vi.fn().mockResolvedValue(undefined),
 			dispose: vi.fn().mockResolvedValue(undefined),
 			ingestHookEvent: vi.fn().mockResolvedValue(undefined),
@@ -804,8 +764,7 @@ describe("createInteractiveSessionRuntime", () => {
 				};
 			}),
 			readMessages: vi.fn().mockResolvedValue([]),
-			readSessionCompactionState: vi.fn().mockResolvedValue(undefined),
-			updateSessionCompactionState: vi.fn(),
+			applySessionCompaction: vi.fn(),
 			stop: vi.fn().mockResolvedValue(undefined),
 			dispose: vi.fn().mockResolvedValue(undefined),
 			ingestHookEvent: vi.fn().mockResolvedValue(undefined),
@@ -861,7 +820,9 @@ describe("createInteractiveSessionRuntime", () => {
 		});
 
 		expect(result?.finishReason).toBe("completed");
-		expect(manager.readMessages).toHaveBeenCalledWith("session-1");
+		expect(manager.readMessages).toHaveBeenCalledWith("session-1", {
+			view: "active",
+		});
 		expect(manager.start).toHaveBeenCalledTimes(2);
 		expect(manager.start).toHaveBeenNthCalledWith(
 			2,
@@ -967,7 +928,9 @@ describe("createInteractiveSessionRuntime", () => {
 		await runtime.ensureReady();
 		await runtime.restartWithCurrentMessages();
 
-		expect(manager.readMessages).toHaveBeenCalledWith("session-1");
+		expect(manager.readMessages).toHaveBeenCalledWith("session-1", {
+			view: "active",
+		});
 		expect(manager.start).toHaveBeenCalledTimes(2);
 		expect(manager.start).toHaveBeenNthCalledWith(
 			2,
@@ -1018,7 +981,9 @@ describe("createInteractiveSessionRuntime", () => {
 			})
 			.catch((error) => error);
 		await vi.waitFor(() => {
-			expect(manager.readMessages).toHaveBeenCalledWith("session-1");
+			expect(manager.readMessages).toHaveBeenCalledWith("session-1", {
+				view: "active",
+			});
 		});
 
 		let cleanupSettled = false;

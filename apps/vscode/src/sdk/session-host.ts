@@ -9,11 +9,12 @@ import type {
 	PendingPromptsDeleteInput,
 	PendingPromptsListInput,
 	PendingPromptsUpdateInput,
+	ReadSessionMessagesOptions,
 	RestoreInput,
 	RestoreResult,
 	SendSessionInput,
 	SessionAccumulatedUsage,
-	SessionCompactionState,
+	SessionCompactionInput,
 	SessionHistoryRecord,
 	SessionPendingPrompt,
 	SessionRecord,
@@ -35,14 +36,20 @@ export interface SdkSessionHost {
 	list(limit?: number, options?: Omit<ClineCoreListHistoryOptions, "limit">): Promise<SessionHistoryRecord[]>
 	listHistory(options?: ClineCoreListHistoryOptions): Promise<SessionHistoryRecord[]>
 	delete(sessionId: string): Promise<boolean>
-	readMessages(sessionId: string): Promise<SdkInitialMessages>
 	/**
-	 * Like readMessages, but prefers the live in-memory conversation when the
-	 * session is still resident, so an in-flight (or just-aborted) turn is not
-	 * lost to the persisted transcript lagging behind.
+	 * The persisted transcript: its `history` (default, every message as
+	 * produced) or its `active` context (after the last compaction).
 	 */
-	readLiveMessages?(sessionId: string): Promise<SdkInitialMessages>
-	updateSessionCompactionState?(sessionId: string, state: SessionCompactionState): Promise<{ updated: boolean }>
+	readMessages(sessionId: string, options?: ReadSessionMessagesOptions): Promise<SdkInitialMessages>
+	/**
+	 * The session's active context (or, with `{ view: "history" }`, its whole
+	 * history), preferring the live in-memory conversation when the session is
+	 * still resident, so an in-flight (or just-aborted) turn is not lost to the
+	 * persisted transcript lagging behind.
+	 */
+	readLiveMessages?(sessionId: string, options?: ReadSessionMessagesOptions): Promise<SdkInitialMessages>
+	/** Replace the session's active context with a compaction of it (manual compact). */
+	applySessionCompaction?(sessionId: string, input: SessionCompactionInput): Promise<{ updated: boolean }>
 	restore(input: RestoreInput): Promise<RestoreResult>
 	/** Diffs a checkpoint snapshot against the current working tree. */
 	compareCheckpoint?(input: CompareCheckpointInput): Promise<CompareCheckpointResult>
@@ -65,17 +72,30 @@ export interface SdkSessionHost {
 export type SdkInitialMessages = NonNullable<StartSessionInput["initialMessages"]>
 
 /**
- * Reads the current conversation of a session. The persisted transcript is
- * written after Core reports a turn done, so a host that tracks live
- * sessions is asked for the in-memory conversation first; the persisted
- * transcript is the answer for a host that does not, or for a session that
- * is no longer resident. Every reader that maps a visible message to its
- * position in the conversation must use this, so that a lookup and the edit
- * it enables agree on which messages exist.
+ * Reads the conversation a session continues from: its active context (the
+ * messages after its last compaction). The persisted transcript is written
+ * after Core reports a turn done, so a host that tracks live sessions is
+ * asked for the in-memory conversation first; the persisted active context
+ * is the answer for a host that does not, or for a session that is no longer
+ * resident. Use this to seed a session that continues the conversation.
  */
-export function readCurrentMessages(
+export function readCurrentContext(
 	sessionHost: Pick<SdkSessionHost, "readMessages" | "readLiveMessages">,
 	sessionId: string,
 ): Promise<SdkInitialMessages> {
-	return sessionHost.readLiveMessages?.(sessionId) ?? sessionHost.readMessages(sessionId)
+	return sessionHost.readLiveMessages?.(sessionId) ?? sessionHost.readMessages(sessionId, { view: "active" })
+}
+
+/**
+ * Reads a session's whole history, as the user sees it, including messages of
+ * a resident session not persisted yet. Every reader that maps a visible
+ * message to its position in the conversation (edits, checkpoints) must use
+ * this, so that a lookup and the edit it enables agree on which messages
+ * exist.
+ */
+export function readHistoryMessages(
+	sessionHost: Pick<SdkSessionHost, "readMessages" | "readLiveMessages">,
+	sessionId: string,
+): Promise<SdkInitialMessages> {
+	return sessionHost.readLiveMessages?.(sessionId, { view: "history" }) ?? sessionHost.readMessages(sessionId)
 }

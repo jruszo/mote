@@ -78,6 +78,15 @@ export class ConversationStore {
 		}
 	}
 
+	/**
+	 * Replace the transcript with a compacted one. Unlike `replaceMessages`,
+	 * display-only entries are not carried over: they belong to the replaced
+	 * history, which is persisted before this is called.
+	 */
+	replaceTranscript(messages: readonly MessageWithMetadata[]): void {
+		this.messages = messages.slice();
+	}
+
 	resetForRun(): void {
 		this.messages = [];
 		this.conversationId = createConversationId();

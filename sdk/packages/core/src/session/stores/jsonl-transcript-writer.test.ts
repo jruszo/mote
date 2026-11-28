@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { parseMessagesFile } from "@cline/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+	findActiveSegmentStart,
 	JsonlTranscriptWriter,
 	transcriptMessageFingerprint,
 } from "./jsonl-transcript-writer";
@@ -235,7 +236,202 @@ describe("JsonlTranscriptWriter", () => {
 	});
 });
 
+describe("JsonlTranscriptWriter compaction", () => {
+	const dirs: string[] = [];
+	afterEach(() => {
+		for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true });
+	});
+
+	const msg = (n: number): Message => ({
+		id: `m${n}`,
+		role: n % 2 ? "user" : "assistant",
+		content: `message ${n}`,
+	});
+	const summary: Message = { id: "s", role: "user", content: "summary" };
+
+	function setup() {
+		const dir = mkdtempSync(join(tmpdir(), "jsonl-compaction-"));
+		dirs.push(dir);
+		const path = join(dir, "s1.messages.jsonl");
+		const normalize = (message: Message) => ({ ...message });
+		const make = () => {
+			const writer = new JsonlTranscriptWriter();
+			return {
+				write: (messages: Message[]) =>
+					writer.write({ path, header, messages, normalize }),
+				compact: (messages: Message[], compacted: Message[]) =>
+					writer.compact({ path, header, messages, compacted, normalize }),
+			};
+		};
+		const read = (view?: "active") =>
+			parseMessagesFile<Message>(readFileSync(path, "utf8"), { view });
+		return { path, make, read };
+	}
+
+	it("keeps history and follows the compacted context", () => {
+		const { make, read } = setup();
+		const writer = make();
+		writer.write([msg(1), msg(2)]);
+		// msg(3) was never persisted before the compaction: it is flushed.
+		writer.compact([msg(1), msg(2), msg(3)], [summary, msg(3)]);
+		expect(writer.write([summary, msg(3), msg(4)])).toMatchObject({
+			mode: "append",
+			fromIndex: 2,
+		});
+		expect(read()?.messages).toEqual([msg(1), msg(2), msg(3), msg(4)]);
+		expect(read("active")).toMatchObject({
+			messages: [summary, msg(3), msg(4)],
+			compactions: 1,
+		});
+	});
+
+	it("never truncates into history when the active context changes", () => {
+		const { make, read } = setup();
+		const writer = make();
+		writer.compact([msg(1), msg(2)], [summary]);
+		writer.write([summary, msg(3), msg(4)]);
+		// A rewind within the active segment cuts only what follows.
+		writer.write([summary, msg(3)]);
+		expect(read()?.messages).toEqual([msg(1), msg(2), msg(3)]);
+		// A rewind past the carried messages starts a new, empty segment and
+		// keeps everything already written as history.
+		writer.write([]);
+		expect(read()?.messages).toEqual([msg(1), msg(2), msg(3)]);
+		expect(read("active")?.messages).toEqual([]);
+	});
+
+	it("resumes in a new process without rewriting history", () => {
+		const { path, make, read } = setup();
+		make().compact([msg(1), msg(2)], [summary]);
+		const segmentStart = findActiveSegmentStart(path);
+		expect(segmentStart).toBeGreaterThan(0);
+		const history = readFileSync(path, "utf8").slice(0, segmentStart);
+
+		const resumed = make();
+		const result = resumed.write([summary, msg(3)]);
+		expect(result).toMatchObject({ mode: "resumed" });
+		// The carried summary already on disk is kept, not rewritten.
+		expect(result.mode === "resumed" ? result.keptBytes : 0).toBeGreaterThan(
+			segmentStart ?? 0,
+		);
+		expect(readFileSync(path, "utf8").startsWith(history)).toBe(true);
+		expect(resumed.write([summary, msg(3), msg(4)])).toMatchObject({
+			mode: "append",
+			fromIndex: 2,
+		});
+		expect(read()?.messages).toEqual([msg(1), msg(2), msg(3), msg(4)]);
+		expect(read("active")?.messages).toEqual([summary, msg(3), msg(4)]);
+	});
+
+	it("finds the last marker across scan chunks", () => {
+		const { path, make, read } = setup();
+		const writer = make();
+		const big = (n: number): Message => ({
+			id: `b${n}`,
+			role: "user",
+			content: "x".repeat(700_000),
+		});
+		writer.compact([big(1), big(2)], [summary]);
+		writer.compact([summary, big(3), big(4)], [summary, msg(5)]);
+		const start = findActiveSegmentStart(path) ?? 0;
+		const contents = readFileSync(path, "utf8");
+		expect(contents.slice(0, start).endsWith("\n")).toBe(true);
+		expect(contents.slice(start)).toBe(
+			[
+				{ type: "message", message: summary },
+				{ type: "message", message: msg(5) },
+				{ type: "system_prompt", system_prompt: null },
+			]
+				.map((record) => `${JSON.stringify(record)}\n`)
+				.join(""),
+		);
+		expect(read()?.messages.map((message) => message.id)).toEqual([
+			"b1",
+			"b2",
+			"b3",
+			"b4",
+		]);
+	});
+
+	it("starts a new segment when a carried message changes", () => {
+		const { make, read } = setup();
+		const writer = make();
+		writer.compact([msg(1), msg(2)], [summary, msg(2)]);
+		writer.write([summary, msg(2), msg(3)]);
+		// Restored to the state before the compaction (e.g. a retried turn).
+		expect(writer.write([msg(1), msg(2)])).toMatchObject({ mode: "reset" });
+		expect(read("active")).toMatchObject({
+			messages: [msg(1), msg(2)],
+			compactions: 2,
+		});
+		// The restored messages are carried, not new; msg(3) was written as
+		// history and stays there.
+		expect(read()?.messages).toEqual([msg(1), msg(2), msg(3)]);
+		writer.write([msg(1), msg(2), msg(4)]);
+		expect(read()?.messages).toEqual([msg(1), msg(2), msg(3), msg(4)]);
+	});
+
+	it("keeps messages added since the last write in history on a reset", () => {
+		const { make, read } = setup();
+		const writer = make();
+		writer.compact([msg(1), msg(2)], [summary]);
+		writer.write([summary, msg(3)]);
+		// The carried summary changed and msg(4) was never written.
+		const edited: Message = { ...summary, content: "edited summary" };
+		expect(writer.write([edited, msg(3), msg(4)])).toMatchObject({
+			mode: "reset",
+		});
+		expect(read("active")?.messages).toEqual([edited, msg(3), msg(4)]);
+		expect(read()?.messages).toEqual([msg(1), msg(2), msg(3), msg(4)]);
+	});
+
+	it("starts a new segment when a new process sees changed carried messages", () => {
+		const { make, read } = setup();
+		make().compact([msg(1), msg(2)], [summary]);
+		expect(make().write([msg(1), msg(2)])).toMatchObject({ mode: "reset" });
+		// The active context is exact. The segment held one message, so only
+		// one restored message is carried: restoring older messages can repeat
+		// some of them in the history, but never drops any.
+		expect(read("active")?.messages).toEqual([msg(1), msg(2)]);
+		expect(read()?.messages).toEqual([msg(1), msg(2), msg(2)]);
+	});
+
+	it("keeps the system prompt per segment", () => {
+		const { path, read } = setup();
+		const writer = new JsonlTranscriptWriter();
+		const normalize = (message: Message) => ({ ...message });
+		writer.compact({
+			path,
+			header,
+			messages: [msg(1)],
+			compacted: [summary],
+			systemPrompt: "sys",
+			normalize,
+		});
+		expect(read("active")).toMatchObject({
+			messages: [summary],
+			systemPrompt: "sys",
+		});
+		const resumed = new JsonlTranscriptWriter();
+		resumed.write({ path, header, messages: [summary], normalize });
+		expect(read("active")?.systemPrompt).toBeUndefined();
+	});
+
+	it("reports no segment for a file without compaction", () => {
+		const { path, make } = setup();
+		make().write([msg(1)]);
+		expect(findActiveSegmentStart(path)).toBeUndefined();
+	});
+});
+
 describe("transcriptMessageFingerprint", () => {
+	it("ignores undefined-valued keys, which JSON drops", () => {
+		const base = { role: "user", content: "hi" };
+		expect(transcriptMessageFingerprint({ ...base, metrics: undefined })).toBe(
+			transcriptMessageFingerprint(base),
+		);
+	});
+
 	it("is stable for equal structures and differs for changed ones", () => {
 		const base = { role: "user", content: [{ type: "text", text: "hi" }] };
 		expect(transcriptMessageFingerprint(base)).toBe(

@@ -41,12 +41,14 @@ import type {
 	ListSessionsOptions,
 	PendingPromptMutationResult,
 	PendingPromptsServiceApi,
+	ReadSessionMessagesOptions,
 	RestoreSessionInput,
 	RestoreSessionResult,
 	RuntimeHost,
 	RuntimeHostSubscribeOptions,
 	SendSessionInput,
 	SessionAccumulatedUsage,
+	SessionCompactionInput,
 	SessionConnectionUpdate,
 	SessionUsageSummary,
 	StartSessionInput,
@@ -56,10 +58,6 @@ import { isSessionNotFoundError } from "../../runtime/host/runtime-host";
 import { RuntimeHostEventBus } from "../../runtime/host/runtime-host-support";
 import type { PluginCommandsApi } from "../../services/plugin-command-api";
 import { withSessionHistoryOriginMetadata } from "../../session/history-origin";
-import {
-	parseSessionCompactionState,
-	type SessionCompactionState,
-} from "../../session/models/session-compaction";
 import {
 	type SessionManifest,
 	SessionManifestSchema,
@@ -902,9 +900,6 @@ export class HubRuntimeHost implements RuntimeHost {
 						}
 					: {}),
 				initialMessages: input.initialMessages,
-				...(input.initialCompactionState
-					? { initialCompactionState: input.initialCompactionState }
-					: {}),
 			});
 		this.registerPlannedSession(
 			plannedSessionId,
@@ -1059,12 +1054,6 @@ export class HubRuntimeHost implements RuntimeHost {
 											plugins: toJsonRecord(
 												startConfig.plugins as Record<string, unknown>,
 											),
-										}
-									: {}),
-								...(startConfig.initialCompactionState
-									? {
-											initialCompactionState:
-												startConfig.initialCompactionState,
 										}
 									: {}),
 							}
@@ -1516,28 +1505,34 @@ export class HubRuntimeHost implements RuntimeHost {
 		}
 	}
 
-	async updateSessionCompactionState(
+	async applySessionCompaction(
 		sessionId: string,
-		state: SessionCompactionState,
+		input: SessionCompactionInput,
 	): Promise<{ updated: boolean }> {
 		const target = sessionId.trim();
 		if (!target) return { updated: false };
 		const reply = await this.client.command(
-			"session.compaction.update",
-			{ sessionId: target, state },
+			"session.compaction.apply",
+			{
+				sessionId: target,
+				messages: input.messages,
+				...(input.systemPrompt !== undefined
+					? { systemPrompt: input.systemPrompt }
+					: {}),
+			},
 			target,
 		);
 		if (!reply.ok) {
 			captureSdkError(this.telemetry, {
 				component: "core",
-				operation: "hub.runtime_host.update_session_compaction_state",
+				operation: "hub.runtime_host.apply_session_compaction",
 				error: new Error(
-					hubReplyErrorMessage(reply, "session.compaction.update"),
+					hubReplyErrorMessage(reply, "session.compaction.apply"),
 				),
 				severity: "warn",
 				handled: true,
 				context: {
-					command: "session.compaction.update",
+					command: "session.compaction.apply",
 					sessionId: target,
 					errorCode: reply.error?.code,
 				},
@@ -1548,24 +1543,9 @@ export class HubRuntimeHost implements RuntimeHost {
 		};
 	}
 
-	async readSessionCompactionState(
-		sessionId: string,
-	): Promise<SessionCompactionState | undefined> {
-		const target = sessionId.trim();
-		if (!target) return undefined;
-		const reply = await this.client.command(
-			"session.compaction.get",
-			{ sessionId: target },
-			target,
-		);
-		if (!reply.ok) {
-			throw new Error(hubReplyErrorMessage(reply, "session.compaction.get"));
-		}
-		return parseSessionCompactionState(reply.payload?.state);
-	}
-
 	async readSessionMessages(
 		sessionId: string,
+		options?: ReadSessionMessagesOptions,
 	): Promise<import("@cline/llms").MessageWithMetadata[]> {
 		const target = sessionId.trim();
 		if (!target) {
@@ -1573,7 +1553,10 @@ export class HubRuntimeHost implements RuntimeHost {
 		}
 		const reply = await this.client.command(
 			"session.messages",
-			{ sessionId: target },
+			{
+				sessionId: target,
+				...(options?.view ? { view: options.view } : {}),
+			},
 			target,
 		);
 		if (!reply.ok) {

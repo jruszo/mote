@@ -7,7 +7,6 @@ import {
 	type ClineCore,
 	type ClineCoreStartConfig,
 	createContextCompactionPrepareTurn,
-	createSessionCompactionState,
 	createUserInstructionConfigService,
 	findCheckpointForRun,
 	formatSessionPluginIssue,
@@ -15,12 +14,10 @@ import {
 	isSessionNotFoundError,
 	isSkillsToolAvailable,
 	ProviderSettingsManager,
-	projectSessionCompactionState,
 	RuntimeOAuthTokenManager,
 	readGlobalSettings,
 	readSessionCheckpointHistory,
 	resolveProviderApiKeyFromSettings,
-	type SessionCompactionState,
 	type SessionPendingPrompt,
 	type SessionRecord,
 	SessionSource,
@@ -126,10 +123,10 @@ const COMPACT_WHILE_RUNNING_MESSAGE =
 	"Cannot compact while a response is in progress. Try again once the current turn finishes.";
 
 /**
- * Manual `/compact`, mirroring the CLI's local command: summarizes the full
- * canonical transcript and stores it as the session's compaction sidecar, so
- * the next turn and resumes use the compacted working context while the saved
- * history stays intact. Returns the text shown to the user.
+ * Manual `/compact`, mirroring the CLI's local command: compacts the
+ * session's current (active) context and applies it, so the next turn and
+ * resumes continue from the compacted context while the transcript keeps the
+ * replaced messages as history. Returns the text shown to the user.
  */
 async function compactSession(
 	ctx: SidecarContext,
@@ -141,7 +138,7 @@ async function compactSession(
 	if ((await manager.get(sessionId))?.status === "running") {
 		return COMPACT_WHILE_RUNNING_MESSAGE;
 	}
-	const messages = await manager.readMessages(sessionId);
+	const messages = await manager.readMessages(sessionId, { view: "active" });
 	const conversationMessages = messages.filter(
 		(message) => message.metadata?.displayOnly !== true,
 	);
@@ -195,15 +192,12 @@ async function compactSession(
 	if (!result?.messages) {
 		return "No compaction needed.";
 	}
-	const { updated } = await manager.updateSessionCompactionState(
-		sessionId,
-		createSessionCompactionState({
-			sourceMessages: messages,
-			compactedMessages: result.messages,
-			conversationId: sessionId,
-			systemPrompt: result.systemPrompt,
-		}),
-	);
+	const { updated } = await manager.applySessionCompaction(sessionId, {
+		messages: result.messages,
+		...(result.systemPrompt !== undefined
+			? { systemPrompt: result.systemPrompt }
+			: {}),
+	});
 	if (!updated) {
 		throw new Error("Compaction could not be saved. Try again.");
 	}
@@ -406,15 +400,22 @@ export function refreshWorkspaceMetadata(cwd: string): void {
 // Session data helpers
 // ---------------------------------------------------------------------------
 
+/**
+ * Read a local session's transcript: its `history` (default) or its
+ * `active` context, which is what a resumed or rebuilt session is seeded
+ * with.
+ */
 function readPersistedChatMessages(
 	sessionId: string,
+	view: "history" | "active" = "history",
 ): MessageWithMetadata[] | null {
 	const path = sharedSessionMessagesPath(sessionId);
 	if (!existsSync(path)) return null;
 	try {
 		return (
-			parseMessagesFile<MessageWithMetadata>(readFileSync(path, "utf8"))
-				?.messages ?? null
+			parseMessagesFile<MessageWithMetadata>(readFileSync(path, "utf8"), {
+				view,
+			})?.messages ?? null
 		);
 	} catch {
 		return null;
@@ -1032,14 +1033,15 @@ async function handleStart(
 			: requestedSessionId
 				? binding.kind === "ssh"
 					? await manager
-							.readMessages(requestedSessionId)
+							.readMessages(requestedSessionId, { view: "active" })
 							.catch((error: unknown) => {
 								// The desktop supplies an ID before a new remote session exists.
 								// Only this startup read may treat missing history as empty.
 								if (isSessionNotFoundError(error)) return undefined;
 								throw error;
 							})
-					: (readPersistedChatMessages(requestedSessionId) ?? undefined)
+					: (readPersistedChatMessages(requestedSessionId, "active") ??
+						undefined)
 				: undefined;
 	// Resolved once start() returns; the mistake-limit prompt reads it lazily.
 	let startedSessionId = requestedSessionId;
@@ -1220,12 +1222,9 @@ async function startRebuiltSession(
 	sessionId: string,
 	config: JsonRecord,
 	systemPrompt: string,
+	/** The session's active context, which the rebuilt session continues. */
 	messages: MessageWithMetadata[],
-	compactionState: SessionCompactionState | undefined,
 ): Promise<void> {
-	const projectedMessages = compactionState
-		? projectSessionCompactionState(compactionState, messages)
-		: undefined;
 	const restarted = await manager.start({
 		...splitCoreSessionConfig(
 			buildCoreSessionConfig(
@@ -1241,15 +1240,6 @@ async function startRebuiltSession(
 		source: SessionSource.DESKTOP,
 		interactive: true,
 		initialMessages: messages,
-		...(projectedMessages
-			? {
-					initialCompactionState: createSessionCompactionState({
-						sourceMessages: messages,
-						compactedMessages: projectedMessages,
-						systemPrompt: compactionState?.system_prompt,
-					}),
-				}
-			: {}),
 		toolPolicies: resolveToolPolicies(config),
 	});
 	if (restarted.sessionId !== sessionId) {
@@ -1275,24 +1265,15 @@ async function rebuildSessionForProviderChange(
 		binding.kind === "ssh"
 			? await withRemoteProviderCredentials(nextConfig)
 			: nextConfig;
-	const [messages, compactionState, previousSystemPrompt, nextSystemPrompt] =
-		await Promise.all([
-			manager.readMessages(sessionId),
-			manager.readSessionCompactionState(sessionId).catch((error) => {
-				ctx.logger?.log?.("Failed to read desktop session compaction state", {
-					sessionId,
-					error,
-					severity: "warn",
-				});
-				return undefined;
-			}),
-			binding.kind === "ssh"
-				? readExplicitSystemPrompt(effectivePreviousConfig)
-				: resolveSystemPrompt(effectivePreviousConfig),
-			binding.kind === "ssh"
-				? readExplicitSystemPrompt(effectiveNextConfig)
-				: resolveSystemPrompt(effectiveNextConfig),
-		]);
+	const [messages, previousSystemPrompt, nextSystemPrompt] = await Promise.all([
+		manager.readMessages(sessionId, { view: "active" }),
+		binding.kind === "ssh"
+			? readExplicitSystemPrompt(effectivePreviousConfig)
+			: resolveSystemPrompt(effectivePreviousConfig),
+		binding.kind === "ssh"
+			? readExplicitSystemPrompt(effectiveNextConfig)
+			: resolveSystemPrompt(effectiveNextConfig),
+	]);
 
 	cancelSidecarMistakeQuestions(ctx, sessionId, "Session provider changed");
 	await manager.stop(sessionId);
@@ -1305,7 +1286,6 @@ async function rebuildSessionForProviderChange(
 			effectiveNextConfig,
 			nextSystemPrompt,
 			messages,
-			compactionState,
 		);
 		replacementStarted = true;
 		// Reusing a session id preserves its existing manifest. Treat refreshing
@@ -1327,7 +1307,6 @@ async function rebuildSessionForProviderChange(
 				effectivePreviousConfig,
 				previousSystemPrompt,
 				messages,
-				compactionState,
 			);
 			await manager.updateSessionConnection(
 				sessionId,
@@ -1534,18 +1513,15 @@ async function recoverSessionAfterHubLoss(
 				try {
 					const systemPrompt = await resolveSystemPrompt(session.config);
 					if (!stillWanted()) break;
-					const compactionState = await manager
-						.readSessionCompactionState(sessionId)
-						.catch(() => undefined);
-					if (!stillWanted()) break;
 					await startRebuiltSession(
 						manager,
 						ctx,
 						sessionId,
 						session.config,
 						systemPrompt,
-						readPersistedChatMessages(sessionId) ?? session.messages ?? [],
-						compactionState,
+						readPersistedChatMessages(sessionId, "active") ??
+							session.messages ??
+							[],
 					);
 					if (!stillWanted()) {
 						// Undo a cancelled rebuild only while the projection still

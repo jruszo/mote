@@ -180,4 +180,51 @@ describe("SessionRuntime provider request build", () => {
 		expect(build).toHaveBeenCalledTimes(4);
 		expect(textOf(seen[0][0])).toContain("compacted summary");
 	});
+
+	it("makes a compaction the transcript and records the replaced messages", async () => {
+		const seen: AgentMessage[][] = [];
+		const onTranscriptCompacted = vi.fn();
+		let compactions = 0;
+		const session = createSession(
+			{
+				prepareTurn: async (context) => {
+					// Compact once, before the second model call.
+					if (context.iteration < 2 || compactions > 0) return undefined;
+					compactions++;
+					return {
+						messages: [
+							{ role: "user", content: "compacted summary" },
+							...context.messages.slice(-2),
+						],
+						replaceTranscript: true,
+					};
+				},
+				onTranscriptCompacted,
+			},
+			seen,
+		);
+		try {
+			const result = await session.run("look it up");
+			expect(result.text).toBe("done");
+		} finally {
+			await session.shutdown();
+		}
+
+		expect(seen).toHaveLength(2);
+		expect(textOf(seen[1][0])).toContain("compacted summary");
+		// The host was given everything said before the cut.
+		expect(onTranscriptCompacted).toHaveBeenCalledTimes(1);
+		const [{ messages: replaced, compacted }] =
+			onTranscriptCompacted.mock.calls[0];
+		expect(replaced).toHaveLength(3);
+		expect(JSON.stringify(replaced[0])).toContain("look it up");
+		expect(compacted).toHaveLength(3);
+		// The transcript is now the compacted context plus the final answer;
+		// the original prompt is no longer held in memory.
+		const transcript = session.getMessages();
+		expect(transcript).toHaveLength(4);
+		expect(JSON.stringify(transcript[0])).toContain("compacted summary");
+		expect(JSON.stringify(transcript)).not.toContain("look it up");
+		expect(JSON.stringify(transcript.at(-1))).toContain("done");
+	});
 });

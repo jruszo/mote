@@ -17,6 +17,8 @@ import {
 	type AgentRuntimeEvent,
 	type BasicLogger,
 	isChatWorkspacePath,
+	serializeCompactionRecord,
+	serializeMessageRecord,
 	serializeMessagesFile,
 	TeamMessageType,
 	type TeamRunRecord,
@@ -32,10 +34,6 @@ import type { TeamEvent } from "../../extensions/tools/team";
 import { ProviderSettingsManager } from "../../services/storage/provider-settings-manager";
 import { CORE_TELEMETRY_EVENTS } from "../../services/telemetry/core-events";
 import { TelemetryService } from "../../services/telemetry/TelemetryService";
-import {
-	createSessionCompactionState,
-	type SessionCompactionState,
-} from "../../session/models/session-compaction";
 import type { SessionManifest } from "../../session/models/session-manifest";
 import { FileSessionService } from "../../session/services/file-session-service";
 import { SessionSource } from "../../types/common";
@@ -905,12 +903,11 @@ describe("LocalRuntimeHost", () => {
 		);
 		sessionService.writeSessionManifest.mockClear();
 
-		// A disk-only writer (compaction path, rename) updated the manifest
+		// A disk-only writer (a rename) updated the manifest
 		// behind the in-memory copy's back; the connection update must re-read
 		// and preserve it instead of clobbering it with the stale copy.
 		const diskManifest = {
 			...manifest,
-			compaction_path: "/tmp/compaction.json",
 			title: "renamed session",
 		};
 		const readSessionManifest = vi.fn().mockResolvedValue(diskManifest);
@@ -928,7 +925,6 @@ describe("LocalRuntimeHost", () => {
 				session_id: sessionId,
 				provider: "openai",
 				model: "codex-test",
-				compaction_path: "/tmp/compaction.json",
 				title: "renamed session",
 			}),
 		);
@@ -6578,219 +6574,235 @@ describe("LocalRuntimeHost", () => {
 		);
 	});
 
-	it("binds unowned initial compaction state to the started session", async () => {
-		const sessionId = "sess-compaction-initial";
+	it("records an automatic compaction in the session transcript", async () => {
+		const sessionId = "sess-auto-compaction";
 		const manifest = createManifest(sessionId);
-		const initialMessages: MessageWithMetadata[] = [
-			{ role: "user", content: "large source" },
-		];
-		const initialCompactionState = createSessionCompactionState({
-			sourceMessages: initialMessages,
-			compactedMessages: [{ role: "user", content: "summary" }],
-			updatedAt: "2026-01-01T00:00:00.000Z",
-		});
 		const sessionService = {
 			ensureSessionsDir: vi.fn().mockReturnValue("/tmp/sessions"),
 			createRootSessionWithArtifacts: vi.fn().mockResolvedValue({
-				manifestPath: "/tmp/manifest-compaction-initial.json",
-				messagesPath: "/tmp/messages-compaction-initial.json",
+				manifestPath: "/tmp/manifest-auto.json",
+				messagesPath: "/tmp/messages-auto.jsonl",
 				manifest,
 			}),
 			persistSessionMessages: vi.fn(),
-			persistSessionCompactionState: vi.fn(),
+			persistSessionCompaction: vi.fn(),
 			updateSessionStatus: vi.fn().mockResolvedValue({ updated: true }),
 			writeSessionManifest: vi.fn(),
 			listSessions: vi.fn().mockResolvedValue([]),
 			deleteSession: vi.fn().mockResolvedValue({ deleted: true }),
 		};
-		const continuedMessages: MessageWithMetadata[] = [
-			...initialMessages,
-			{ role: "user", content: "continue" },
-			{ role: "assistant", content: "continued" },
-		];
-		const run = vi.fn().mockResolvedValue(createResult());
-		const continueRun = vi
-			.fn()
-			.mockResolvedValue(createResult({ messages: continuedMessages }));
 		const createAgent = vi.fn().mockReturnValue({
-			run,
-			continue: continueRun,
+			run: vi.fn().mockResolvedValue(createResult()),
+			continue: vi.fn(),
 			abort: vi.fn(),
 			subscribeEvents: vi.fn().mockReturnValue(() => {}),
 			canStartRun: vi.fn().mockReturnValue(true),
 			getAgentId: vi.fn().mockReturnValue("agent-root-1"),
-			getConversationId: vi.fn().mockReturnValue(sessionId),
+			getConversationId: vi.fn().mockReturnValue("conv-root-1"),
 			restore: vi.fn(),
 			shutdown: vi.fn().mockResolvedValue(undefined),
-			getMessages: vi.fn().mockReturnValue(initialMessages),
-			messages: initialMessages,
+			getMessages: vi.fn().mockReturnValue([]),
+			messages: [],
 		});
 		const manager = new RuntimeHostUnderTest({
 			distinctId,
 			sessionService: sessionService as never,
 			runtimeBuilder: {
-				build: vi.fn().mockReturnValue({
-					tools: [],
-					shutdown: vi.fn(),
-				}),
+				build: vi.fn().mockReturnValue({ tools: [], shutdown: vi.fn() }),
 			},
 			createAgent: createAgent as never,
 		});
-
 		await manager.startSession(
 			normalizeStartInput({
 				config: createConfig({
 					sessionId,
-					compaction: {
-						enabled: true,
-						strategy: "basic",
-						compact: vi.fn(),
-					},
+					compaction: { enabled: true, strategy: "basic" },
 				}),
-				initialMessages,
-				initialCompactionState,
 				interactive: true,
 			}),
 		);
+		const onTranscriptCompacted =
+			createAgent.mock.calls[0]?.[0]?.onTranscriptCompacted;
+		expect(onTranscriptCompacted).toEqual(expect.any(Function));
 
-		// Seeded sessions persist eagerly, so the unowned state is bound and
-		// written as soon as the session starts.
-		expect(sessionService.persistSessionCompactionState).toHaveBeenCalledWith(
+		const messages: MessageWithMetadata[] = [
+			{ role: "user", content: "long history" },
+			{ role: "assistant", content: "answer" },
+		];
+		const compacted: MessageWithMetadata[] = [
+			{ role: "user", content: "summary" },
+		];
+		await onTranscriptCompacted({ messages, compacted, systemPrompt: "sys" });
+
+		expect(sessionService.persistSessionCompaction).toHaveBeenCalledWith(
 			sessionId,
-			expect.objectContaining({
-				conversation_id: sessionId,
-				messages: initialCompactionState.messages,
-			}),
+			{ messages, compacted, systemPrompt: "sys", reason: "auto" },
 		);
-
-		await manager.runTurn({ sessionId, prompt: "continue" });
-
-		expect(continueRun).toHaveBeenCalledTimes(1);
 	});
 
-	// Manual /compact persists a sidecar regardless of the auto-compaction
-	// setting, so the projection must stay wired even when compaction is
-	// disabled — otherwise a manual compaction would silently never reach the
-	// model. Without a sidecar the prepareTurn is a no-op.
-	it("projects compaction state even when compaction is disabled", async () => {
-		const sessionId = "sess-compaction-disabled";
+	it("applies a manual compaction to a resident session's current context", async () => {
+		const sessionId = "sess-manual-compaction";
 		const manifest = createManifest(sessionId);
-		const initialMessages: MessageWithMetadata[] = [
-			{ role: "user", content: "canonical source" },
+		const current: MessageWithMetadata[] = [
+			{ role: "user", content: "request" },
+			{ role: "assistant", content: "answer" },
 		];
-		const initialCompactionState = createSessionCompactionState({
-			sourceMessages: initialMessages,
-			compactedMessages: [{ role: "user", content: "projected summary" }],
-			conversationId: sessionId,
-			updatedAt: "2026-01-01T00:00:00.000Z",
-		});
+		const compacted: MessageWithMetadata[] = [
+			{ role: "user", content: "summary" },
+		];
 		const sessionService = {
 			ensureSessionsDir: vi.fn().mockReturnValue("/tmp/sessions"),
 			createRootSessionWithArtifacts: vi.fn().mockResolvedValue({
-				manifestPath: "/tmp/manifest-compaction-disabled.json",
-				messagesPath: "/tmp/messages-compaction-disabled.json",
+				manifestPath: "/tmp/manifest-manual.json",
+				messagesPath: "/tmp/messages-manual.jsonl",
 				manifest,
 			}),
 			persistSessionMessages: vi.fn(),
-			persistSessionCompactionState: vi.fn(),
+			persistSessionCompaction: vi.fn(),
 			updateSessionStatus: vi.fn().mockResolvedValue({ updated: true }),
 			writeSessionManifest: vi.fn(),
 			listSessions: vi.fn().mockResolvedValue([]),
 			deleteSession: vi.fn().mockResolvedValue({ deleted: true }),
 		};
-		const continuedMessages: MessageWithMetadata[] = [
-			...initialMessages,
-			{ role: "user", content: "follow-up" },
-			{ role: "assistant", content: "continued" },
-		];
-		const run = vi.fn().mockResolvedValue(createResult());
-		const continueRun = vi
-			.fn()
-			.mockResolvedValue(createResult({ messages: continuedMessages }));
+		const canStartRun = vi.fn().mockReturnValue(true);
+		const restore = vi.fn();
 		const createAgent = vi.fn().mockReturnValue({
-			run,
-			continue: continueRun,
+			run: vi.fn().mockResolvedValue(createResult()),
+			continue: vi.fn(),
 			abort: vi.fn(),
 			subscribeEvents: vi.fn().mockReturnValue(() => {}),
-			canStartRun: vi.fn().mockReturnValue(true),
+			canStartRun,
 			getAgentId: vi.fn().mockReturnValue("agent-root-1"),
-			getConversationId: vi.fn().mockReturnValue(sessionId),
-			restore: vi.fn(),
+			getConversationId: vi.fn().mockReturnValue("conv-root-1"),
+			restore,
 			shutdown: vi.fn().mockResolvedValue(undefined),
-			getMessages: vi.fn().mockReturnValue(initialMessages),
-			messages: initialMessages,
+			getMessages: vi.fn().mockReturnValue(current),
+			messages: current,
 		});
 		const manager = new RuntimeHostUnderTest({
 			distinctId,
 			sessionService: sessionService as never,
 			runtimeBuilder: {
-				build: vi.fn().mockReturnValue({
-					tools: [],
-					shutdown: vi.fn(),
-				}),
+				build: vi.fn().mockReturnValue({ tools: [], shutdown: vi.fn() }),
 			},
 			createAgent: createAgent as never,
 		});
-
 		await manager.startSession(
 			normalizeStartInput({
-				config: createConfig({
-					sessionId,
-					compaction: {
-						enabled: false,
-						strategy: "basic",
-					},
-				}),
-				initialMessages,
-				initialCompactionState,
+				config: createConfig({ sessionId, systemPrompt: "sys" }),
+				initialMessages: current,
 				interactive: true,
 			}),
 		);
 
-		const prepareTurn = createAgent.mock.calls[0]?.[0]?.prepareTurn;
-		expect(prepareTurn).toBeDefined();
+		canStartRun.mockReturnValue(false);
+		await expect(
+			manager.applySessionCompaction(sessionId, { messages: compacted }),
+		).resolves.toEqual({ updated: false });
+		expect(sessionService.persistSessionCompaction).not.toHaveBeenCalled();
 
-		// Seeded sessions persist eagerly, so the sidecar lands on disk with
-		// the seeded transcript and remains available for projection without
-		// enabling automatic re-compaction.
-		expect(sessionService.persistSessionCompactionState).toHaveBeenCalledWith(
+		canStartRun.mockReturnValue(true);
+		await expect(
+			manager.applySessionCompaction(sessionId, { messages: compacted }),
+		).resolves.toEqual({ updated: true });
+		expect(sessionService.persistSessionCompaction).toHaveBeenCalledWith(
 			sessionId,
-			expect.objectContaining({
-				conversation_id: sessionId,
-				messages: initialCompactionState.messages,
-			}),
-		);
-
-		await manager.runTurn({ sessionId, prompt: "follow-up" });
-		const followUpMessages = [
-			...initialMessages,
-			{ role: "user", content: "follow-up" },
-		];
-		const projected = await prepareTurn({
-			agentId: "agent-root-1",
-			conversationId: sessionId,
-			parentAgentId: null,
-			iteration: 1,
-			abortSignal: new AbortController().signal,
-			systemPrompt: "",
-			tools: [],
-			messages: followUpMessages,
-			apiMessages: followUpMessages,
-			model: {
-				id: "mock-model",
-				provider: "anthropic",
-				info: { id: "mock-model", maxInputTokens: 100_000 },
+			{
+				messages: current,
+				compacted,
+				systemPrompt: "sys",
+				reason: "manual",
 			},
-		});
-		expect(projected?.messages).toEqual([
-			{ role: "user", content: "projected summary" },
-			{ role: "user", content: "follow-up" },
-		]);
+		);
+		expect(restore).toHaveBeenCalledWith(compacted);
 	});
 
-	// An imported transcript carries another agent's tool calls, so the first
-	// resumed turn summarizes it into the compaction sidecar even with
-	// auto-compaction off. It runs once; later turns project the sidecar.
+	it("reads a resident session's history with its unpersisted messages", async () => {
+		const sessionId = "sess-live-history";
+		const dir = mkdtempSync(join(tmpdir(), "live-history-"));
+		const messagesPath = join(dir, `${sessionId}.messages.jsonl`);
+		const message = (id: string, content: string): MessageWithMetadata => ({
+			id,
+			role: "user",
+			content,
+		});
+		const summary = message("s", "summary");
+		// History m1, m2; a compaction carrying the summary; then m3 on disk.
+		writeFileSync(
+			messagesPath,
+			serializeMessagesFile({
+				header: { sessionId },
+				messages: [message("m1", "one"), message("m2", "two")],
+			}) +
+				serializeCompactionRecord({ carried: 1 }) +
+				serializeMessageRecord(summary) +
+				serializeMessageRecord(message("m3", "three")),
+		);
+		// In memory: the active context plus m4, not persisted yet.
+		const live = [summary, message("m3", "three"), message("m4", "four")];
+		const manifest = createManifest(sessionId);
+		const sessionService = {
+			ensureSessionsDir: vi.fn().mockReturnValue("/tmp/sessions"),
+			createRootSessionWithArtifacts: vi.fn().mockResolvedValue({
+				manifestPath: join(dir, "manifest.json"),
+				messagesPath,
+				manifest,
+			}),
+			persistSessionMessages: vi.fn(),
+			updateSessionStatus: vi.fn().mockResolvedValue({ updated: true }),
+			writeSessionManifest: vi.fn(),
+			listSessions: vi.fn().mockResolvedValue([{ sessionId, messagesPath }]),
+			deleteSession: vi.fn().mockResolvedValue({ deleted: true }),
+		};
+		const createAgent = vi.fn().mockReturnValue({
+			run: vi.fn().mockResolvedValue(createResult()),
+			continue: vi.fn(),
+			abort: vi.fn(),
+			subscribeEvents: vi.fn().mockReturnValue(() => {}),
+			canStartRun: vi.fn().mockReturnValue(true),
+			getAgentId: vi.fn().mockReturnValue("agent-root-1"),
+			getConversationId: vi.fn().mockReturnValue("conv-root-1"),
+			restore: vi.fn(),
+			shutdown: vi.fn().mockResolvedValue(undefined),
+			getMessages: vi.fn().mockReturnValue(live),
+			messages: live,
+		});
+		const manager = new RuntimeHostUnderTest({
+			distinctId,
+			sessionService: sessionService as never,
+			runtimeBuilder: {
+				build: vi.fn().mockReturnValue({ tools: [], shutdown: vi.fn() }),
+			},
+			createAgent: createAgent as never,
+		});
+		try {
+			await manager.startSession(
+				normalizeStartInput({
+					config: createConfig({ sessionId }),
+					initialMessages: live,
+					interactive: true,
+				}),
+			);
+
+			await expect(manager.readLiveSessionMessages(sessionId)).resolves.toBe(
+				live,
+			);
+			await expect(
+				manager.readLiveSessionMessages(sessionId, { view: "history" }),
+			).resolves.toEqual([
+				message("m1", "one"),
+				message("m2", "two"),
+				message("m3", "three"),
+				message("m4", "four"),
+			]);
+			await expect(
+				manager.readSessionMessages(sessionId, { view: "active" }),
+			).resolves.toEqual([summary, message("m3", "three")]);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	it("summarizes an imported session on its first resumed turn", async () => {
 		const initialMessages: MessageWithMetadata[] = [
 			{ role: "user", content: "fix the parser" },
@@ -6825,7 +6837,7 @@ describe("LocalRuntimeHost", () => {
 			sessionId: string,
 			metadata: Record<string, unknown> | undefined,
 			options: {
-				initialCompactionState?: SessionCompactionState;
+				initialMessages?: MessageWithMetadata[];
 				compact?: () => Promise<{ messages: MessageWithMetadata[] }>;
 			} = {},
 		) => {
@@ -6839,7 +6851,7 @@ describe("LocalRuntimeHost", () => {
 				readSessionManifest: vi.fn().mockReturnValue(manifest),
 				createRootSessionWithArtifacts: vi.fn(),
 				persistSessionMessages: vi.fn(),
-				persistSessionCompactionState: vi.fn(),
+				persistSessionCompaction: vi.fn(),
 				updateSessionStatus: vi.fn().mockResolvedValue({ updated: true }),
 				writeSessionManifest: vi.fn(),
 				listSessions: vi.fn().mockResolvedValue([]),
@@ -6884,18 +6896,16 @@ describe("LocalRuntimeHost", () => {
 						sessionId,
 						compaction: { enabled: false, compact },
 					}),
-					initialMessages,
-					...(options.initialCompactionState
-						? { initialCompactionState: options.initialCompactionState }
-						: {}),
+					initialMessages: options.initialMessages ?? initialMessages,
 					interactive: true,
 				}),
 			);
-			const prepareTurn = createAgent.mock.calls[0]?.[0]?.prepareTurn;
-			expect(prepareTurn).toBeDefined();
+			const agentConfig = createAgent.mock.calls[0]?.[0];
+			const prepareTurn = agentConfig?.prepareTurn;
 			const emitStatusNotice = vi.fn();
 			const runPrepareTurn = (
 				abortSignal: AbortSignal = new AbortController().signal,
+				messages: MessageWithMetadata[] = resumedMessages,
 			) =>
 				prepareTurn({
 					agentId: "agent-root-1",
@@ -6905,8 +6915,8 @@ describe("LocalRuntimeHost", () => {
 					abortSignal,
 					systemPrompt: "",
 					tools: [],
-					messages: resumedMessages,
-					apiMessages: resumedMessages,
+					messages,
+					apiMessages: messages,
 					model: {
 						id: "mock-model",
 						provider: "anthropic",
@@ -6914,7 +6924,14 @@ describe("LocalRuntimeHost", () => {
 					},
 					emitStatusNotice,
 				});
-			return { compact, emitStatusNotice, runPrepareTurn, sessionService };
+			return {
+				compact,
+				prepareTurn,
+				emitStatusNotice,
+				runPrepareTurn,
+				sessionService,
+				onTranscriptCompacted: agentConfig?.onTranscriptCompacted,
+			};
 		};
 
 		const imported = await startResumed("sess-imported-resume", {
@@ -6929,6 +6946,9 @@ describe("LocalRuntimeHost", () => {
 			{ role: "user", content: "imported summary" },
 			{ role: "user", content: "keep going" },
 		]);
+		// The summary replaces the transcript, so the foreign history is not
+		// carried into later turns or resumes.
+		expect(first?.replaceTranscript).toBe(true);
 		// Clients tell this apart from a user-requested /compact by the tag.
 		expect(imported.emitStatusNotice).toHaveBeenCalledWith(
 			"compacting",
@@ -6945,44 +6965,47 @@ describe("LocalRuntimeHost", () => {
 				importedFrom: "claude-code",
 			}),
 		);
+		await imported.onTranscriptCompacted({
+			messages: resumedMessages,
+			compacted: first?.messages,
+		});
 		expect(
-			imported.sessionService.persistSessionCompactionState,
+			imported.sessionService.persistSessionCompaction,
 		).toHaveBeenCalledWith(
 			"sess-imported-resume",
-			expect.objectContaining({ source_message_count: resumedMessages.length }),
+			expect.objectContaining({
+				messages: resumedMessages,
+				compacted: first?.messages,
+				reason: "imported",
+			}),
 		);
 
-		const second = await imported.runPrepareTurn();
+		// The next turn continues from the summary without summarizing again.
+		const second = await imported.runPrepareTurn(undefined, [
+			...(first?.messages ?? []),
+			{ role: "assistant", content: "done" },
+		]);
 		expect(imported.compact).toHaveBeenCalledTimes(1);
-		expect(second?.messages).toEqual(first?.messages);
+		expect(second).toBeUndefined();
 
-		// Re-opening later: the persisted sidecar already projects a summary,
+		// Re-opening later: the active context already opens with a summary,
 		// so no second summarizer call is spent.
-		const summarized = await startResumed(
-			"sess-imported-reopen",
-			{ importedFrom: { tool: "claude-code", sourceSessionId: "abc" } },
-			{
-				initialCompactionState: createSessionCompactionState({
-					sourceMessages: initialMessages,
-					compactedMessages: [
-						{
-							role: "user",
-							content: "earlier summary",
-							metadata: { kind: "compaction_summary" },
-						},
-					],
-					conversationId: "sess-imported-reopen",
-				}),
-			},
-		);
-		expect((await summarized.runPrepareTurn())?.messages).toEqual([
+		const summaryContext: MessageWithMetadata[] = [
 			{
 				role: "user",
 				content: "earlier summary",
 				metadata: { kind: "compaction_summary" },
 			},
 			{ role: "user", content: "keep going" },
-		]);
+		];
+		const summarized = await startResumed(
+			"sess-imported-reopen",
+			{ importedFrom: { tool: "claude-code", sourceSessionId: "abc" } },
+			{ initialMessages: summaryContext },
+		);
+		expect(
+			await summarized.runPrepareTurn(undefined, summaryContext),
+		).toBeUndefined();
 		expect(summarized.compact).not.toHaveBeenCalled();
 
 		// An aborted attempt is not an attempt: the next turn tries again.
@@ -7015,369 +7038,12 @@ describe("LocalRuntimeHost", () => {
 		});
 		expect(aborted.compact).toHaveBeenCalledTimes(2);
 
+		// A native session with compaction off has no prepareTurn at all.
 		const native = await startResumed("sess-native-resume", {
 			title: "not imported",
 		});
-		expect(await native.runPrepareTurn()).toBeUndefined();
+		expect(native.prepareTurn).toBeUndefined();
 		expect(native.compact).not.toHaveBeenCalled();
-	});
-
-	it("persists active manual compaction state against the persisted transcript", async () => {
-		const sessionId = "sess-compaction-active-persisted";
-		const tempCwd = mkdtempSync(join(tmpdir(), "compaction-active-"));
-		try {
-			const messagesPath = join(tempCwd, "messages.json");
-			const persistedMessages = [
-				{ role: "user", content: "hi" },
-				{
-					role: "assistant",
-					content: "hello",
-					modelInfo: { maxTokens: 1 },
-				},
-			] as MessageWithMetadata[];
-			const liveMessages = [
-				{ role: "user", content: "hi" },
-				{ role: "assistant", content: "hello" },
-			] as MessageWithMetadata[];
-			writeFileSync(
-				messagesPath,
-				serializeMessagesFile({ header: {}, messages: persistedMessages }),
-				"utf8",
-			);
-			const manifest = {
-				...createManifest(sessionId),
-				messages_path: messagesPath,
-			};
-			const incoming = createSessionCompactionState({
-				sourceMessages: persistedMessages,
-				compactedMessages: [{ role: "user", content: "summary" }],
-				conversationId: sessionId,
-				updatedAt: "2026-01-01T00:00:00Z",
-			});
-			const sessionService = {
-				ensureSessionsDir: vi.fn().mockReturnValue("/tmp/sessions"),
-				createRootSessionWithArtifacts: vi.fn().mockResolvedValue({
-					manifestPath: "/tmp/manifest-compaction-active.json",
-					messagesPath,
-					manifest,
-				}),
-				persistSessionMessages: vi.fn(),
-				persistSessionCompactionState: vi.fn(),
-				updateSessionStatus: vi.fn().mockResolvedValue({ updated: true }),
-				writeSessionManifest: vi.fn(),
-				listSessions: vi.fn().mockResolvedValue([
-					{
-						sessionId,
-						provider: "mock-provider",
-						model: "mock-model",
-						cwd: "/tmp/project",
-						workspaceRoot: "/tmp/project",
-						createdAt: "2026-01-01T00:00:00.000Z",
-						updatedAt: "2026-01-01T00:00:00.000Z",
-						status: "completed",
-						messagesPath,
-					},
-				]),
-				deleteSession: vi.fn().mockResolvedValue({ deleted: true }),
-			};
-			const createAgent = vi.fn().mockReturnValue({
-				run: vi.fn().mockResolvedValue(createResult()),
-				continue: vi.fn(),
-				abort: vi.fn(),
-				subscribeEvents: vi.fn().mockReturnValue(() => {}),
-				canStartRun: vi.fn().mockReturnValue(true),
-				getAgentId: vi.fn().mockReturnValue("agent-root-1"),
-				getConversationId: vi.fn().mockReturnValue(sessionId),
-				restore: vi.fn(),
-				shutdown: vi.fn().mockResolvedValue(undefined),
-				getMessages: vi.fn().mockReturnValue(liveMessages),
-				messages: liveMessages,
-				prepareProviderMessagesForApi: vi.fn(
-					async (messages: MessageWithMetadata[]) => messages,
-				),
-			});
-			const manager = new RuntimeHostUnderTest({
-				distinctId,
-				sessionService: sessionService as never,
-				runtimeBuilder: {
-					build: vi.fn().mockReturnValue({
-						tools: [],
-						shutdown: vi.fn(),
-					}),
-				},
-				createAgent: createAgent as never,
-			});
-
-			await manager.startSession(
-				normalizeStartInput({
-					config: createConfig({
-						sessionId,
-						compaction: {
-							enabled: true,
-							strategy: "basic",
-							compact: vi.fn().mockResolvedValue(undefined),
-						},
-					}),
-					initialMessages: liveMessages,
-					interactive: true,
-				}),
-			);
-
-			await expect(
-				manager.updateSessionCompactionState(sessionId, incoming),
-			).resolves.toEqual({ updated: true });
-			expect(sessionService.persistSessionCompactionState).toHaveBeenCalledWith(
-				sessionId,
-				incoming,
-			);
-			expect(createAgent.mock.results[0]?.value.restore).toHaveBeenCalledWith(
-				persistedMessages,
-			);
-			const prepareTurn = createAgent.mock.calls[0]?.[0]?.prepareTurn;
-			await expect(
-				prepareTurn?.({
-					agentId: "agent-root-1",
-					conversationId: sessionId,
-					parentAgentId: null,
-					iteration: 1,
-					abortSignal: new AbortController().signal,
-					systemPrompt: "",
-					tools: [],
-					messages: [
-						...persistedMessages,
-						{ role: "user", content: "next" },
-					] as MessageWithMetadata[],
-					apiMessages: [
-						...persistedMessages,
-						{ role: "user", content: "next" },
-					] as MessageWithMetadata[],
-					model: {
-						id: "mock-model",
-						provider: "mock-provider",
-						info: { id: "mock-model", maxInputTokens: 100_000 },
-					},
-				}),
-			).resolves.toEqual({
-				messages: [
-					{ role: "user", content: "summary" },
-					{ role: "user", content: "next" },
-				],
-			});
-			expect(
-				createAgent.mock.results[0]?.value.prepareProviderMessagesForApi,
-			).toHaveBeenCalledWith([
-				{ role: "user", content: "summary" },
-				{ role: "user", content: "next" },
-			]);
-		} finally {
-			rmSync(tempCwd, { recursive: true, force: true });
-		}
-	});
-
-	it("persists auto-compaction state against runtime messages and replaces an invalid older sidecar", async () => {
-		// Regression: the orchestrator appends the follow-up user turn to the
-		// conversation store WITHOUT id/ts while the runtime's working
-		// transcript (which prepareTurn sees, and which the compaction state's
-		// source-prefix hash is computed over) carries codec-generated id/ts.
-		// Validating the persist against agent.getMessages() therefore skipped
-		// every auto-compaction write ("Skipped stale session compaction
-		// state") and forced a full re-compaction on every subsequent turn.
-		// Additionally, an unprojectable older sidecar (e.g. invalidated by
-		// resume-time identity churn) must not permanently block a newer valid
-		// state just because its source count is larger.
-		const sessionId = "sess-compaction-auto-persist";
-		const manifest = createManifest(sessionId);
-		const priorMessages: MessageWithMetadata[] = [
-			{ role: "user", content: "task", id: "m1", ts: 1 },
-			{ role: "assistant", content: "working", id: "m2", ts: 2 },
-		];
-		// What the conversation store holds mid-turn: prior transcript plus the
-		// just-appended follow-up WITHOUT identity fields.
-		const storeMessages: MessageWithMetadata[] = [
-			...priorMessages,
-			{ role: "user", content: [{ type: "text", text: "follow-up" }] },
-		];
-		// What the runtime's prepareTurn context carries: the same transcript
-		// with codec-assigned id/ts on the follow-up.
-		const runtimeMessages: MessageWithMetadata[] = [
-			...priorMessages,
-			{
-				role: "user",
-				content: [{ type: "text", text: "follow-up" }],
-				id: "msg_generated_1",
-				ts: 3,
-			},
-		];
-		const sessionService = {
-			ensureSessionsDir: vi.fn().mockReturnValue("/tmp/sessions"),
-			createRootSessionWithArtifacts: vi.fn().mockResolvedValue({
-				manifestPath: "/tmp/manifest-compaction-auto-persist.json",
-				messagesPath: "/tmp/messages-compaction-auto-persist.json",
-				manifest,
-			}),
-			persistSessionMessages: vi.fn(),
-			persistSessionCompactionState: vi.fn(),
-			updateSessionStatus: vi.fn().mockResolvedValue({ updated: true }),
-			writeSessionManifest: vi.fn(),
-			listSessions: vi.fn().mockResolvedValue([]),
-			deleteSession: vi.fn().mockResolvedValue({ deleted: true }),
-		};
-		const createAgent = vi.fn().mockReturnValue({
-			run: vi.fn().mockResolvedValue(createResult()),
-			continue: vi.fn(),
-			abort: vi.fn(),
-			subscribeEvents: vi.fn().mockReturnValue(() => {}),
-			canStartRun: vi.fn().mockReturnValue(true),
-			getAgentId: vi.fn().mockReturnValue("agent-root-1"),
-			getConversationId: vi.fn().mockReturnValue(sessionId),
-			restore: vi.fn(),
-			shutdown: vi.fn().mockResolvedValue(undefined),
-			getMessages: vi.fn().mockReturnValue(storeMessages),
-			messages: storeMessages,
-		});
-		const manager = new RuntimeHostUnderTest({
-			distinctId,
-			sessionService: sessionService as never,
-			runtimeBuilder: {
-				build: vi.fn().mockReturnValue({
-					tools: [],
-					shutdown: vi.fn(),
-				}),
-			},
-			createAgent: createAgent as never,
-		});
-
-		await manager.startSession(
-			normalizeStartInput({
-				config: createConfig({
-					sessionId,
-					compaction: {
-						enabled: true,
-						strategy: "basic",
-						compact: vi.fn().mockResolvedValue({
-							messages: [{ role: "user", content: "summary" }],
-						}),
-					},
-				}),
-				initialMessages: priorMessages,
-				interactive: true,
-			}),
-		);
-
-		// Simulate an invalid older sidecar squatting in the session: it covers
-		// MORE messages than the live transcript (so it can never project), and
-		// under a count-first stale guard it would block every replacement.
-		const staleState = createSessionCompactionState({
-			sourceMessages: [
-				...runtimeMessages,
-				{ role: "assistant", content: "old extra message", id: "m4", ts: 4 },
-			],
-			compactedMessages: [{ role: "user", content: "stale summary" }],
-			conversationId: sessionId,
-			updatedAt: "2026-01-01T00:00:00.000Z",
-		});
-		const activeSessions = Reflect.get(manager as object, "sessions") as Map<
-			string,
-			{ compactionState?: typeof staleState }
-		>;
-		const activeSession = activeSessions.get(sessionId);
-		expect(activeSession).toBeDefined();
-		if (!activeSession) {
-			throw new Error("expected active session");
-		}
-		activeSession.compactionState = staleState;
-
-		const prepareTurn = createAgent.mock.calls[0]?.[0]?.prepareTurn;
-		expect(prepareTurn).toBeDefined();
-
-		const result = await prepareTurn({
-			agentId: "agent-root-1",
-			conversationId: sessionId,
-			parentAgentId: null,
-			iteration: 1,
-			abortSignal: new AbortController().signal,
-			systemPrompt: "",
-			tools: [],
-			messages: runtimeMessages,
-			apiMessages: runtimeMessages,
-			model: {
-				id: "mock-model",
-				provider: "mock-provider",
-				// Tiny budget so the auto trigger always fires.
-				info: { id: "mock-model", maxInputTokens: 10 },
-			},
-		});
-		expect(result?.messages).toEqual([{ role: "user", content: "summary" }]);
-
-		// The sidecar write must validate against the exact source messages the
-		// state was computed from, not the store's id-less mid-turn shapes.
-		expect(sessionService.persistSessionCompactionState).toHaveBeenCalledWith(
-			sessionId,
-			expect.objectContaining({
-				conversation_id: sessionId,
-				source_message_count: runtimeMessages.length,
-				messages: [{ role: "user", content: "summary" }],
-			}),
-		);
-	});
-
-	it("orders equal-length compaction updates by parsed timestamp", async () => {
-		const sessionId = "inactive-session";
-		const tempCwd = mkdtempSync(join(tmpdir(), "compaction-stale-"));
-		try {
-			const messagesPath = join(tempCwd, "messages.json");
-			const sourceMessages: MessageWithMetadata[] = [
-				{ role: "user", content: "source" },
-			];
-			writeFileSync(
-				messagesPath,
-				serializeMessagesFile({ header: {}, messages: sourceMessages }),
-				"utf8",
-			);
-			const current = createSessionCompactionState({
-				sourceMessages,
-				compactedMessages: [{ role: "user", content: "current" }],
-				conversationId: sessionId,
-				updatedAt: "2026-01-01T00:00:00.500Z",
-			});
-			const incoming = createSessionCompactionState({
-				sourceMessages,
-				compactedMessages: [{ role: "user", content: "incoming" }],
-				conversationId: sessionId,
-				updatedAt: "2026-01-01T00:00:00Z",
-			});
-			const sessionService = {
-				ensureSessionsDir: vi.fn().mockReturnValue("/tmp/sessions"),
-				listSessions: vi.fn().mockResolvedValue([
-					{
-						sessionId,
-						provider: "mock-provider",
-						model: "mock-model",
-						cwd: "/tmp/project",
-						workspaceRoot: "/tmp/project",
-						createdAt: "2026-01-01T00:00:00.000Z",
-						updatedAt: "2026-01-01T00:00:00.000Z",
-						status: "running",
-						messagesPath,
-					},
-				]),
-				readSessionCompactionState: vi.fn().mockResolvedValue(current),
-				persistSessionCompactionState: vi.fn(),
-			};
-			const manager = new RuntimeHostUnderTest({
-				distinctId,
-				sessionService: sessionService as never,
-			});
-
-			await expect(
-				manager.updateSessionCompactionState(sessionId, incoming),
-			).resolves.toEqual({ updated: false });
-			expect(
-				sessionService.persistSessionCompactionState,
-			).not.toHaveBeenCalled();
-		} finally {
-			rmSync(tempCwd, { recursive: true, force: true });
-		}
 	});
 
 	it("formats prompt in core and merges explicit + mention user files", async () => {

@@ -1,6 +1,9 @@
 import {
 	appendFileSync,
+	closeSync,
 	mkdirSync,
+	openSync,
+	readSync,
 	statSync,
 	truncateSync,
 	writeFileSync,
@@ -8,6 +11,7 @@ import {
 import { dirname } from "node:path";
 import {
 	type MessagesFileHeader,
+	serializeCompactionRecord,
 	serializeMessageRecord,
 	serializeMessagesFileHeader,
 	serializeSystemPromptRecord,
@@ -24,8 +28,21 @@ interface SystemPromptRecord {
 interface TrackedTranscriptFile {
 	/** File size after our last write; a mismatch means someone else wrote. */
 	size: number;
-	headerEnd: number;
-	/** Fingerprint of each persisted message, as passed in (pre-normalization). */
+	/**
+	 * Byte offset where the active segment starts: right after the header, or
+	 * after the last compaction record and nothing before it is ever touched.
+	 */
+	segmentStart: number;
+	/**
+	 * How many leading messages of the active segment the last compaction
+	 * record carries. A change inside them cannot be written in place: the
+	 * history view skips exactly that many records after the marker.
+	 */
+	carried: number;
+	/**
+	 * Fingerprint of each message in the active segment, as passed in
+	 * (pre-normalization).
+	 */
 	fingerprints: string[];
 	/**
 	 * The message objects last written, by index. A message passed again as
@@ -47,8 +64,31 @@ export interface JsonlTranscriptWriteInput<TMessage> {
 	normalize: (message: TMessage) => unknown;
 }
 
+export interface JsonlTranscriptCompactInput<TMessage>
+	extends JsonlTranscriptWriteInput<TMessage> {
+	/** The compacted context that replaces `messages` from now on. */
+	compacted: readonly TMessage[];
+	reason?: string;
+	ts?: string;
+}
+
 export type JsonlTranscriptWriteResult =
 	| { mode: "full"; bytes: number }
+	| {
+			mode: "resumed";
+			/** Bytes kept: history plus the unchanged part of the active segment. */
+			keptBytes: number;
+			bytes: number;
+	  }
+	| {
+			/**
+			 * The carried messages changed (for example the transcript was
+			 * restored to its state before a compaction), so a new compaction
+			 * record now carries the whole active context.
+			 */
+			mode: "reset";
+			bytes: number;
+	  }
 	| {
 			mode: "append";
 			/** Index of the first message (re)written. */
@@ -127,8 +167,12 @@ export function transcriptMessageFingerprint(value: unknown): string {
 				}
 				mix(8);
 				for (const key of Object.keys(node)) {
+					const child = (node as Record<string, unknown>)[key];
+					// JSON drops undefined-valued keys, so they do not change
+					// what is on disk; copies made by spreading often add them.
+					if (child === undefined) continue;
 					visit(key, depth + 1);
-					visit((node as Record<string, unknown>)[key], depth + 1);
+					visit(child, depth + 1);
 				}
 				return;
 			}
@@ -152,24 +196,131 @@ function fileSize(path: string): number | undefined {
 	}
 }
 
+const COMPACTION_MARKER = Buffer.from('\n{"type":"compaction"', "utf8");
+const MESSAGE_LINE_PREFIX = '{"type":"message"';
+const SYSTEM_PROMPT_LINE_PREFIX = '{"type":"system_prompt"';
+const SCAN_CHUNK_BYTES = 1 << 20;
+
+export interface ActiveSegment {
+	/** Byte offset just past the last compaction record's line. */
+	start: number;
+	/** That record's `carried` count. */
+	carried: number;
+}
+
+function readCarried(line: string): number {
+	try {
+		const carried = (JSON.parse(line) as { carried?: unknown }).carried;
+		return typeof carried === "number" &&
+			Number.isInteger(carried) &&
+			carried > 0
+			? carried
+			: 0;
+	} catch {
+		return 0;
+	}
+}
+
+/**
+ * Locate the active segment of a transcript: what follows its last
+ * compaction record. Undefined when the file has no compaction record (or
+ * does not exist). Reads the file in fixed-size chunks, so it never holds
+ * more than one chunk of a long transcript. Message records cannot contain
+ * the marker: JSON strings escape newlines, so a line can only start with
+ * `{"type":"compaction"` when it is a compaction record.
+ */
+export function findActiveSegment(path: string): ActiveSegment | undefined {
+	let fd: number;
+	try {
+		fd = openSync(path, "r");
+	} catch {
+		return undefined;
+	}
+	try {
+		const buffer = Buffer.allocUnsafe(SCAN_CHUNK_BYTES);
+		const overlap = COMPACTION_MARKER.length - 1;
+		let lastMarker = -1;
+		let position = 0;
+		let carry = 0;
+		for (;;) {
+			const read = readSync(fd, buffer, carry, buffer.length - carry, position);
+			if (read <= 0) break;
+			const filled = carry + read;
+			const at = buffer.subarray(0, filled).lastIndexOf(COMPACTION_MARKER);
+			if (at !== -1) lastMarker = position - carry + at;
+			position += read;
+			carry = Math.min(overlap, filled);
+			buffer.copy(buffer, 0, filled - carry, filled);
+		}
+		if (lastMarker === -1) return undefined;
+		// Read the marker's line up to its newline.
+		const lineStart = lastMarker + 1;
+		const chunks: Buffer[] = [];
+		let offset = lineStart;
+		for (;;) {
+			const read = readSync(fd, buffer, 0, buffer.length, offset);
+			if (read <= 0) return undefined;
+			const newline = buffer.subarray(0, read).indexOf(0x0a);
+			if (newline !== -1) {
+				chunks.push(Buffer.from(buffer.subarray(0, newline)));
+				return {
+					start: offset + newline + 1,
+					carried: readCarried(Buffer.concat(chunks).toString("utf8")),
+				};
+			}
+			chunks.push(Buffer.from(buffer.subarray(0, read)));
+			offset += read;
+		}
+	} finally {
+		closeSync(fd);
+	}
+}
+
+/** Byte offset just past the last compaction record, or undefined. */
+export function findActiveSegmentStart(path: string): number | undefined {
+	return findActiveSegment(path)?.start;
+}
+
+function readFrom(path: string, start: number): string {
+	const fd = openSync(path, "r");
+	try {
+		const size = statSync(path).size;
+		const buffer = Buffer.allocUnsafe(Math.max(0, size - start));
+		let read = 0;
+		while (read < buffer.length) {
+			const n = readSync(fd, buffer, read, buffer.length - read, start + read);
+			if (n <= 0) break;
+			read += n;
+		}
+		return buffer.subarray(0, read).toString("utf8");
+	} finally {
+		closeSync(fd);
+	}
+}
+
 /**
  * Writes session transcripts as JSONL, appending only what changed since the
  * previous write of the same file in this process.
+ *
+ * The messages passed in are the session's active context: everything after
+ * the file's last compaction record (or the whole transcript when it has
+ * none). History before that record is never rewritten.
  *
  * For each write the incoming message list is compared, by fingerprint, with
  * what this writer last put on disk. Messages past the first difference are
  * cut off (`truncate` to that line's offset) and re-appended; an unchanged
  * prefix is never re-serialized. The first write of a file in a process, or
- * any write after the file changed size behind our back, rewrites the whole
- * file. Writes are synchronous so in-process readers never observe a partial
- * record.
+ * any write after the file changed size behind our back, compares against
+ * the active segment on disk instead (the whole file is rewritten only when
+ * it has no compaction record). Writes are synchronous so in-process readers
+ * never observe a partial record.
  */
 export class JsonlTranscriptWriter {
 	private readonly files = new Map<string, TrackedTranscriptFile>();
 
 	constructor(private readonly maxTrackedFiles = 64) {}
 
-	/** Drop tracking for a file, forcing the next write to rewrite it. */
+	/** Drop tracking for a file, forcing the next write to re-read it. */
 	forget(path: string): void {
 		this.files.delete(path);
 	}
@@ -187,9 +338,45 @@ export class JsonlTranscriptWriter {
 				this.track(path, tracked);
 				return result;
 			}
+			const segment = findActiveSegment(path);
+			if (segment) {
+				const { state, result } = this.adoptSegment(input, segment);
+				this.track(path, state);
+				return result;
+			}
 			const { state, bytes } = this.writeFull(input);
 			this.track(path, state);
 			return { mode: "full", bytes };
+		} catch (error) {
+			this.files.delete(path);
+			throw error;
+		}
+	}
+
+	/**
+	 * Record a compaction: persist `messages` (so history keeps everything
+	 * said before the cut), then append a compaction record and the
+	 * compacted messages, which become the active segment that later writes
+	 * compare against.
+	 */
+	compact<TMessage>(
+		input: JsonlTranscriptCompactInput<TMessage>,
+	): JsonlTranscriptWriteResult {
+		this.write(input);
+		const { path } = input;
+		const state = this.files.get(path);
+		if (!state) {
+			throw new Error(`Transcript ${path} is not tracked after writing it`);
+		}
+		try {
+			const bytes = this.appendSegment(
+				input,
+				state,
+				input.compacted,
+				input.reason,
+				input.ts,
+			);
+			return { mode: "append", fromIndex: 0, bytes };
 		} catch (error) {
 			this.files.delete(path);
 			throw error;
@@ -205,6 +392,79 @@ export class JsonlTranscriptWriter {
 		}
 	}
 
+	/**
+	 * Append a compaction record carrying the first `carried` of `messages`
+	 * (all of them by default), then the messages and the system prompt. The
+	 * messages become the active segment.
+	 */
+	private appendSegment<TMessage>(
+		input: JsonlTranscriptWriteInput<TMessage>,
+		state: TrackedTranscriptFile,
+		messages: readonly TMessage[],
+		reason?: string,
+		ts?: string,
+		carried = messages.length,
+	): number {
+		const marker = serializeCompactionRecord({
+			carried,
+			ts: ts ?? new Date().toISOString(),
+			...(reason ? { reason } : {}),
+		});
+		const parts = [marker];
+		let offset = state.size + byteLength(marker);
+		state.segmentStart = offset;
+		state.carried = carried;
+		state.fingerprints = [];
+		state.objects = [];
+		state.ends = [];
+		for (const message of messages) {
+			const line = serializeMessageRecord(input.normalize(message));
+			parts.push(line);
+			offset += byteLength(line);
+			state.fingerprints.push(transcriptMessageFingerprint(message));
+			state.objects.push(message);
+			state.ends.push(offset);
+		}
+		// Each segment states its system prompt, so a reader or a later
+		// process never depends on records before the cut.
+		const wantedPrompt = input.systemPrompt || null;
+		const line = serializeSystemPromptRecord(wantedPrompt);
+		parts.push(line);
+		state.systemPrompts.push({ offset, value: wantedPrompt });
+		offset += byteLength(line);
+		appendFileSync(input.path, parts.join(""), "utf8");
+		const bytes = offset - state.size;
+		state.size = offset;
+		return bytes;
+	}
+
+	/**
+	 * Start a new segment from `messages` after the current one: used when a
+	 * carried message changed (for example the transcript was restored to an
+	 * earlier state), which cannot be written in place because the history
+	 * view could not tell it apart from new history. The current segment is
+	 * left as it is, so nothing already written as history is lost. The new
+	 * record carries as many messages as that segment held (`persistedCount`);
+	 * messages beyond that were never on disk and count as history. A restore
+	 * to older messages can therefore repeat some of them in the history; the
+	 * active context is always exact.
+	 */
+	private resetSegment<TMessage>(
+		input: JsonlTranscriptWriteInput<TMessage>,
+		state: TrackedTranscriptFile,
+		persistedCount: number,
+	): JsonlTranscriptWriteResult {
+		const bytes = this.appendSegment(
+			input,
+			state,
+			input.messages,
+			"reset",
+			undefined,
+			Math.min(input.messages.length, persistedCount),
+		);
+		return { mode: "reset", bytes };
+	}
+
 	private writeFull<TMessage>(input: JsonlTranscriptWriteInput<TMessage>): {
 		state: TrackedTranscriptFile;
 		bytes: number;
@@ -214,7 +474,8 @@ export class JsonlTranscriptWriter {
 		let offset = byteLength(header);
 		const state: TrackedTranscriptFile = {
 			size: 0,
-			headerEnd: offset,
+			segmentStart: offset,
+			carried: 0,
 			fingerprints: [],
 			objects: [],
 			ends: [],
@@ -240,6 +501,112 @@ export class JsonlTranscriptWriter {
 		return { state, bytes: offset };
 	}
 
+	/**
+	 * First write of a compacted file in this process: compare the incoming
+	 * messages with the active segment's records (by serialized line, which
+	 * costs one read of the active segment, never of the history), keep the
+	 * unchanged part and append the rest.
+	 */
+	private adoptSegment<TMessage>(
+		input: JsonlTranscriptWriteInput<TMessage>,
+		segment: ActiveSegment,
+	): { state: TrackedTranscriptFile; result: JsonlTranscriptWriteResult } {
+		const existing: Array<{ line: string; end: number }> = [];
+		const systemPrompts: SystemPromptRecord[] = [];
+		const text = readFrom(input.path, segment.start);
+		let offset = segment.start;
+		let cursor = 0;
+		while (cursor < text.length) {
+			const newline = text.indexOf("\n", cursor);
+			// A last line without its newline is an interrupted write: it
+			// never matches an incoming record, so it gets cut off.
+			const lineEnd = newline === -1 ? text.length : newline + 1;
+			const line = text.slice(cursor, lineEnd);
+			const end = offset + byteLength(line);
+			if (line.startsWith(MESSAGE_LINE_PREFIX)) {
+				existing.push({ line, end });
+			} else if (line.startsWith(SYSTEM_PROMPT_LINE_PREFIX)) {
+				try {
+					const value = (JSON.parse(line) as { system_prompt?: unknown })
+						.system_prompt;
+					systemPrompts.push({
+						offset,
+						value: typeof value === "string" ? value : null,
+					});
+				} catch {}
+			}
+			offset = end;
+			cursor = lineEnd;
+		}
+		const state: TrackedTranscriptFile = {
+			size: offset,
+			segmentStart: segment.start,
+			carried: segment.carried,
+			fingerprints: [],
+			objects: [],
+			ends: [],
+			systemPrompts,
+		};
+		const { messages } = input;
+		const lines = messages.map((message) =>
+			serializeMessageRecord(input.normalize(message)),
+		);
+		let same = 0;
+		while (
+			same < lines.length &&
+			same < existing.length &&
+			lines[same] === existing[same].line
+		) {
+			same++;
+		}
+		const divergent = same < existing.length;
+		if (divergent && same < segment.carried) {
+			return {
+				state,
+				result: this.resetSegment(input, state, existing.length),
+			};
+		}
+		for (let i = 0; i < same; i++) {
+			state.fingerprints.push(transcriptMessageFingerprint(messages[i]));
+			state.objects.push(messages[i]);
+			state.ends.push(existing[i].end);
+		}
+		if (divergent) {
+			const keepUntil = same === 0 ? segment.start : existing[same - 1].end;
+			truncateSync(input.path, keepUntil);
+			state.size = keepUntil;
+			state.systemPrompts = systemPrompts.filter(
+				(record) => record.offset < keepUntil,
+			);
+		}
+		const keptBytes = state.size;
+		const parts: string[] = [];
+		let size = state.size;
+		for (let i = same; i < messages.length; i++) {
+			parts.push(lines[i]);
+			size += byteLength(lines[i]);
+			state.fingerprints.push(transcriptMessageFingerprint(messages[i]));
+			state.objects.push(messages[i]);
+			state.ends.push(size);
+		}
+		// System prompt records before the segment are not read, so restate
+		// the prompt unless the segment itself records the wanted one.
+		const persistedPrompt = state.systemPrompts.at(-1)?.value;
+		const wantedPrompt = input.systemPrompt || null;
+		if (persistedPrompt === undefined || persistedPrompt !== wantedPrompt) {
+			const line = serializeSystemPromptRecord(wantedPrompt);
+			parts.push(line);
+			state.systemPrompts.push({ offset: size, value: wantedPrompt });
+			size += byteLength(line);
+		}
+		if (parts.length > 0) {
+			appendFileSync(input.path, parts.join(""), "utf8");
+		}
+		const bytes = size - state.size;
+		state.size = size;
+		return { state, result: { mode: "resumed", keptBytes, bytes } };
+	}
+
 	private writeIncremental<TMessage>(
 		state: TrackedTranscriptFile,
 		input: JsonlTranscriptWriteInput<TMessage>,
@@ -263,10 +630,13 @@ export class JsonlTranscriptWriter {
 		// file, including any system prompt record after the last message.
 		let truncatedTo: number | undefined;
 		const divergent = firstDifferent < state.fingerprints.length;
+		if (divergent && firstDifferent < state.carried) {
+			return this.resetSegment(input, state, state.fingerprints.length);
+		}
 		const keepUntil = !divergent
 			? state.size
 			: firstDifferent === 0
-				? state.headerEnd
+				? state.segmentStart
 				: state.ends[firstDifferent - 1];
 		if (keepUntil < state.size) {
 			truncateSync(input.path, keepUntil);

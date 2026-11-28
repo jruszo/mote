@@ -2431,7 +2431,14 @@ export class AgentRuntime {
 
 		let next = request;
 		if (result.messages) {
-			next = { ...next, messages: shareOrCopyMessages(result.messages) };
+			const messages = shareOrCopyMessages(result.messages);
+			next = { ...next, messages };
+			if (result.replaceTranscript) {
+				// Compaction: the compacted messages become the transcript, so
+				// the replaced history is no longer held in memory. Later
+				// messages of this run append to it.
+				this.state.messages = [...messages];
+			}
 		}
 		if (result.systemPrompt !== undefined) {
 			next = { ...next, systemPrompt: result.systemPrompt };

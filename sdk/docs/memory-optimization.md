@@ -1,8 +1,10 @@
 # Memory usage on long-running tasks
 
-Status: review findings, the P0 fixes, and append-only JSONL transcript
-persistence, on branch `perf/memory-p0`. The benchmark that measures the
-effect, and its results, are at the end.
+Status: review findings, the P0 fixes, append-only JSONL transcript
+persistence, and a windowed transcript that keeps only the active context in
+memory (change 12, design in [`windowed-transcript.md`](windowed-transcript.md)),
+on branch `perf/memory-p0`. The benchmark that measures the effect, and its
+results, are at the end.
 
 ## Why memory grows on long tasks
 
@@ -97,11 +99,18 @@ source in the benchmark):
   duplicate means one canonical representation.
 - ~~**Request copies per turn.**~~ Done (change 11): requests share frozen
   transcript messages instead of copying the transcript twice per turn.
-- **Compaction is projection-only.** The canonical prefix stays in memory
-  forever, and each turn re-hashes the compacted prefix (SHA-256 over JSON)
-  and deep-copies it with `JSON.parse(JSON.stringify(...))`
-  (`session/models/session-compaction.ts`). Evict the compacted prefix to
-  disk and keep a rolling per-index hash.
+- ~~**Compaction is projection-only.**~~ Done (change 12): a compaction
+  replaces the in-memory transcript and is recorded in the JSONL file; the
+  replaced history lives only on disk. The sidecar, its prefix hashing and
+  its deep copies are gone.
+- **Run results keep every tool output.** `AgentResult.toolCalls` records
+  each tool call of a run with its full output
+  (`SessionRuntime.currentRunToolCalls`). With the windowed transcript this
+  is the largest remaining growth on long autonomous runs: about 121 MB of
+  the 258 MB live growth at 2,000 tool calls (the raw output, plus its JSON
+  copy whose memo is keyed by the output). Automation results, hub replies
+  and cron reports ship these outputs, so bounding them is a contract
+  change.
 - **Hook proxies ship full snapshots for non-streaming events.**
   `hub-client-contributions.ts` already skips streaming events (#14091), but
   `message-added`, `tool-*` and `turn-*` still serialize the full snapshot
@@ -144,6 +153,7 @@ in UI history and persisted sessions. This was left unchanged.
 | 7 | Middle-truncation of oversized results is memoized by source string and limit, bounded to 32M source characters, and cleared on conversation reset. | `core/src/session/services/message-builder.ts` |
 | 8 | Transcripts are JSONL (`<id>.messages.jsonl`), replacing the single-document `messages.json`: a header line, one record per message, and `system_prompt` records (last wins). Each write appends only new messages. When an existing message changed or the list shrank (rewind, metadata merged into a turn), the file is truncated after the last unchanged message and the rest re-appended. The first write in a process, or a write after the file changed size behind the writer, rewrites the whole file. | `shared/src/session/messages-file.ts`, `core/src/session/stores/jsonl-transcript-writer.ts`, `session-manifest-store.ts`, readers in core, CLI and desktop |
 | 9 | Per-turn work over the whole history (see below). | `agents/src/agent-runtime.ts`, `core/src/runtime/orchestration/session-runtime-orchestrator.ts`, `runtime/config/agent-message-codec.ts`, `session/services/message-builder.ts`, `session/stores/jsonl-transcript-writer.ts`, `extensions/context/compaction.ts` |
+| 12 | Windowed transcript: a compaction replaces the in-memory transcript (`replaceTranscript`) and is appended to the JSONL file as a `compaction` record plus the compacted messages. The file keeps the full history (`history` view) and the session holds only its active context (`active` view); resume, restart and fork seed sessions with the active context; manual `/compact` compacts the current context. The compaction sidecar is removed. See [`windowed-transcript.md`](windowed-transcript.md). | `shared/src/session/messages-file.ts`, `agents/src/agent-runtime.ts`, `core/src/session/stores/jsonl-transcript-writer.ts`, `session-manifest-store.ts`, `runtime/orchestration/session-runtime-orchestrator.ts`, `runtime/host/local-runtime-host.ts`, hub handlers, CLI, VS Code and desktop clients |
 
 ### Transcript format (change 8)
 
@@ -427,3 +437,26 @@ late turns 2.6 ms (original 81.2 ms).
   Bun's `--smol` mode made no difference at 1,000 turns, so the peak is not
   a GC-tuning problem. The next memory wins are a single canonical
   transcript and copy-on-write request messages (P1).
+
+#### After change 12 (windowed transcript)
+
+With a 200k-token model limit (`--max-input-tokens 200000`), so
+auto-compaction runs. Median of 3. Raw results:
+`benchmarks/memory-2000turns-windowed.json` and
+`benchmarks/memory-windowed.json`; details and the no-limit control in
+[`windowed-transcript.md`](windowed-transcript.md#results).
+
+| Metric (2,000 turns) | Original | Change 11, no limit | Change 12, 200k limit | vs original |
+|---|---:|---:|---:|---:|
+| Wall time | 977.6 s | 67.1–82.7 s | 2.5 s | -99.7% |
+| Peak memory in use | 2375 MB | 1327–1338 MB | 484 MB | -79.6% |
+| Allocator footprint after GC | 1618 MB | 1256–1272 MB | 475 MB | -70.6% |
+| Late turn time | 1018.7 ms | 70.9–84.4 ms | 1.1 ms | -99.9% |
+| Messages in memory | 4000 | 4000 | 56 | |
+
+The session holds 56 messages at the end; the file holds the full
+4,000-message history and 58 compaction records. Without a model limit
+(no compaction) change 12 measures the same as change 11. The remaining
+growth is mostly per-run tool-call records (P1, "Run results keep every
+tool output").
+

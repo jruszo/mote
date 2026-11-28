@@ -9,7 +9,6 @@ import {
 	type StartSessionResult,
 } from "../../runtime/host/runtime-host";
 import { readPersistedMessagesFile } from "../../runtime/host/runtime-host-support";
-import { createSessionCompactionState } from "../../session/models/session-compaction";
 import { SessionVersioningService } from "../../session/session-versioning-service";
 import { createLocalHubScheduleRuntimeHandlers } from "../daemon/runtime-handlers";
 import { HubServerTransport } from "../server";
@@ -113,7 +112,9 @@ describe("HubServerTransport boundaries", () => {
 				expect(readLiveSessionMessages).toHaveBeenCalledWith("session-1");
 				expect(readSessionMessages).not.toHaveBeenCalled();
 			} else {
-				expect(readSessionMessages).toHaveBeenCalledWith("session-1");
+				expect(readSessionMessages).toHaveBeenCalledWith("session-1", {
+					view: "active",
+				});
 			}
 			expect(startSession).toHaveBeenCalledWith(
 				expect.objectContaining({
@@ -799,7 +800,7 @@ describe("HubServerTransport boundaries", () => {
 			sessionId: "session-1",
 		});
 
-		expect(readMessages).toHaveBeenCalledWith("session-1");
+		expect(readMessages).toHaveBeenCalledWith("session-1", { view: "history" });
 		expect(reply).toMatchObject({
 			version: "v1",
 			requestId: "req-1",
@@ -1581,8 +1582,8 @@ describe("HubServerTransport boundaries", () => {
 		});
 	});
 
-	it("authorizes compaction sidecar access from server session state, not mutable metadata", async () => {
-		const readSessionCompactionState = vi.fn();
+	it("authorizes compaction access from server session state, not mutable metadata", async () => {
+		const applySessionCompaction = vi.fn();
 		const transport = createTransport({
 			sessionHost: {
 				getSession: vi.fn().mockResolvedValue({
@@ -1594,7 +1595,7 @@ describe("HubServerTransport boundaries", () => {
 					cwd: "/tmp/project",
 					metadata: { hubCapabilityOwnerClientId: "attacker-client" },
 				}),
-				readSessionCompactionState,
+				applySessionCompaction,
 			},
 		});
 		const ctx = getContext(transport);
@@ -1603,33 +1604,24 @@ describe("HubServerTransport boundaries", () => {
 		const reply = await transport.handleCommand({
 			version: "v1",
 			requestId: "req-compact",
-			command: "session.compaction.get",
+			command: "session.compaction.apply",
 			clientId: "attacker-client",
 			sessionId: "session-1",
+			payload: { messages: [{ role: "user", content: "summary" }] },
 		});
 
 		expect(reply).toMatchObject({
 			ok: false,
 			error: { code: "session_wrong_client" },
 		});
-		expect(readSessionCompactionState).not.toHaveBeenCalled();
+		expect(applySessionCompaction).not.toHaveBeenCalled();
 	});
 
-	it("does not grant compaction sidecar ownership from session attach", async () => {
-		const state = createSessionCompactionState({
-			sourceMessages: [{ role: "user", content: "source" }],
-			compactedMessages: [{ role: "user", content: "summary" }],
-			conversationId: "session-1",
-		});
-		const readSessionCompactionState = vi.fn().mockResolvedValue(state);
-		const updateSessionCompactionState = vi
-			.fn()
-			.mockResolvedValue({ updated: true });
+	it("does not grant compaction ownership from session attach", async () => {
+		const compacted = [{ role: "user" as const, content: "summary" }];
+		const applySessionCompaction = vi.fn().mockResolvedValue({ updated: true });
 		const transport = createTransport({
-			sessionHost: {
-				readSessionCompactionState,
-				updateSessionCompactionState,
-			},
+			sessionHost: { applySessionCompaction },
 		});
 		const ctx = getContext(transport);
 		expect(ctx.sessionState.has("session-1")).toBe(false);
@@ -1650,43 +1642,26 @@ describe("HubServerTransport boundaries", () => {
 			ctx.sessionState.get("session-1")?.participants.has("viewer-client"),
 		).toBe(true);
 
-		const getReply = await transport.handleCommand({
-			version: "v1",
-			requestId: "req-compact-get",
-			command: "session.compaction.get",
-			clientId: "viewer-client",
-			sessionId: "session-1",
-		});
 		const updateReply = await transport.handleCommand({
 			version: "v1",
 			requestId: "req-compact-update",
-			command: "session.compaction.update",
+			command: "session.compaction.apply",
 			clientId: "viewer-client",
 			sessionId: "session-1",
-			payload: { state },
+			payload: { messages: compacted },
 		});
 
-		expect(getReply).toMatchObject({
-			ok: false,
-			error: { code: "session_wrong_client" },
-		});
 		expect(updateReply).toMatchObject({
 			ok: false,
 			error: { code: "session_wrong_client" },
 		});
-		expect(readSessionCompactionState).not.toHaveBeenCalled();
-		expect(updateSessionCompactionState).not.toHaveBeenCalled();
+		expect(applySessionCompaction).not.toHaveBeenCalled();
 	});
 
-	it("allows a creator to claim ownerless compaction sidecar ownership", async () => {
-		const state = createSessionCompactionState({
-			sourceMessages: [{ role: "user", content: "source" }],
-			compactedMessages: [{ role: "user", content: "summary" }],
-			conversationId: "session-1",
-		});
-		const readSessionCompactionState = vi.fn().mockResolvedValue(state);
+	it("allows a creator to claim ownerless compaction ownership", async () => {
+		const applySessionCompaction = vi.fn().mockResolvedValue({ updated: true });
 		const transport = createTransport({
-			sessionHost: { readSessionCompactionState },
+			sessionHost: { applySessionCompaction },
 		});
 		const ctx = getContext(transport);
 		ensureSessionParticipant(ctx, "session-1", "viewer-client", "participant");
@@ -1707,22 +1682,25 @@ describe("HubServerTransport boundaries", () => {
 		const getReply = await transport.handleCommand({
 			version: "v1",
 			requestId: "req-compact-get",
-			command: "session.compaction.get",
+			command: "session.compaction.apply",
 			clientId: "owner-client",
 			sessionId: "session-1",
+			payload: { messages: [{ role: "user", content: "summary" }] },
 		});
 
 		expect(getReply).toMatchObject({
 			ok: true,
-			payload: { state },
+			payload: { updated: true },
 		});
-		expect(readSessionCompactionState).toHaveBeenCalledWith("session-1");
+		expect(applySessionCompaction).toHaveBeenCalledWith("session-1", {
+			messages: [{ role: "user", content: "summary" }],
+		});
 	});
 
-	it("clears compaction sidecar ownership when the owner detaches", async () => {
-		const readSessionCompactionState = vi.fn();
+	it("clears compaction ownership when the owner detaches", async () => {
+		const applySessionCompaction = vi.fn();
 		const transport = createTransport({
-			sessionHost: { readSessionCompactionState },
+			sessionHost: { applySessionCompaction },
 		});
 		const ctx = getContext(transport);
 		ensureSessionState(ctx, "session-1", "owner-client", "creator");
@@ -1747,22 +1725,23 @@ describe("HubServerTransport boundaries", () => {
 		const getReply = await transport.handleCommand({
 			version: "v1",
 			requestId: "req-compact-get",
-			command: "session.compaction.get",
+			command: "session.compaction.apply",
 			clientId: "viewer-client",
 			sessionId: "session-1",
+			payload: { messages: [{ role: "user", content: "summary" }] },
 		});
 
 		expect(getReply).toMatchObject({
 			ok: false,
 			error: { code: "session_wrong_client" },
 		});
-		expect(readSessionCompactionState).not.toHaveBeenCalled();
+		expect(applySessionCompaction).not.toHaveBeenCalled();
 	});
 
-	it("clears compaction sidecar ownership when the owner unregisters", async () => {
-		const readSessionCompactionState = vi.fn();
+	it("clears compaction ownership when the owner unregisters", async () => {
+		const applySessionCompaction = vi.fn();
 		const transport = createTransport({
-			sessionHost: { readSessionCompactionState },
+			sessionHost: { applySessionCompaction },
 		});
 		const ctx = getContext(transport);
 		ensureSessionState(ctx, "session-1", "owner-client", "creator");
@@ -1786,27 +1765,23 @@ describe("HubServerTransport boundaries", () => {
 		const getReply = await transport.handleCommand({
 			version: "v1",
 			requestId: "req-compact-get",
-			command: "session.compaction.get",
+			command: "session.compaction.apply",
 			clientId: "viewer-client",
 			sessionId: "session-1",
+			payload: { messages: [{ role: "user", content: "summary" }] },
 		});
 
 		expect(getReply).toMatchObject({
 			ok: false,
 			error: { code: "session_wrong_client" },
 		});
-		expect(readSessionCompactionState).not.toHaveBeenCalled();
+		expect(applySessionCompaction).not.toHaveBeenCalled();
 	});
 
-	it("returns compaction sidecar state to the server-owned session client", async () => {
-		const state = createSessionCompactionState({
-			sourceMessages: [{ role: "user", content: "source" }],
-			compactedMessages: [{ role: "user", content: "summary" }],
-			conversationId: "session-1",
-		});
-		const readSessionCompactionState = vi.fn().mockResolvedValue(state);
+	it("applies a compaction for the server-owned session client", async () => {
+		const applySessionCompaction = vi.fn().mockResolvedValue({ updated: true });
 		const transport = createTransport({
-			sessionHost: { readSessionCompactionState },
+			sessionHost: { applySessionCompaction },
 		});
 		const ctx = getContext(transport);
 		ensureSessionState(ctx, "session-1", "owner-client", "creator");
@@ -1814,22 +1789,25 @@ describe("HubServerTransport boundaries", () => {
 		const reply = await transport.handleCommand({
 			version: "v1",
 			requestId: "req-compact-get",
-			command: "session.compaction.get",
+			command: "session.compaction.apply",
 			clientId: "owner-client",
 			sessionId: "session-1",
+			payload: { messages: [{ role: "user", content: "summary" }] },
 		});
 
 		expect(reply).toMatchObject({
 			ok: true,
-			payload: { sessionId: "session-1", state },
+			payload: { updated: true },
 		});
-		expect(readSessionCompactionState).toHaveBeenCalledWith("session-1");
+		expect(applySessionCompaction).toHaveBeenCalledWith("session-1", {
+			messages: [{ role: "user", content: "summary" }],
+		});
 	});
 
-	it("rejects invalid compaction sidecar updates before calling the session host", async () => {
-		const updateSessionCompactionState = vi.fn();
+	it("rejects a compaction without messages before calling the session host", async () => {
+		const applySessionCompaction = vi.fn();
 		const transport = createTransport({
-			sessionHost: { updateSessionCompactionState },
+			sessionHost: { applySessionCompaction },
 		});
 		const ctx = getContext(transport);
 		ensureSessionState(ctx, "session-1", "owner-client", "creator");
@@ -1837,17 +1815,17 @@ describe("HubServerTransport boundaries", () => {
 		const reply = await transport.handleCommand({
 			version: "v1",
 			requestId: "req-compact-update-invalid",
-			command: "session.compaction.update",
+			command: "session.compaction.apply",
 			clientId: "owner-client",
 			sessionId: "session-1",
-			payload: { state: { version: 1, messages: "bad" } },
+			payload: { messages: "bad" },
 		});
 
 		expect(reply).toMatchObject({
 			ok: false,
-			error: { code: "invalid_compaction_state" },
+			error: { code: "invalid_compaction" },
 		});
-		expect(updateSessionCompactionState).not.toHaveBeenCalled();
+		expect(applySessionCompaction).not.toHaveBeenCalled();
 	});
 
 	it("never captures the transcript into event or reply snapshots", async () => {
@@ -1922,17 +1900,11 @@ describe("HubServerTransport boundaries", () => {
 		expect(readSessionMessages).not.toHaveBeenCalled();
 	});
 
-	it("publishes session updates after successful compaction sidecar updates", async () => {
-		const state = createSessionCompactionState({
-			sourceMessages: [{ role: "user", content: "source" }],
-			compactedMessages: [{ role: "user", content: "summary" }],
-			conversationId: "session-1",
-		});
-		const updateSessionCompactionState = vi
-			.fn()
-			.mockResolvedValue({ updated: true });
+	it("publishes session updates after an applied compaction", async () => {
+		const compacted = [{ role: "user" as const, content: "summary" }];
+		const applySessionCompaction = vi.fn().mockResolvedValue({ updated: true });
 		const transport = createTransport({
-			sessionHost: { updateSessionCompactionState },
+			sessionHost: { applySessionCompaction },
 		});
 		const ctx = getContext(transport);
 		const events: HubEventEnvelope[] = [];
@@ -1942,20 +1914,19 @@ describe("HubServerTransport boundaries", () => {
 		const reply = await transport.handleCommand({
 			version: "v1",
 			requestId: "req-compact-update",
-			command: "session.compaction.update",
+			command: "session.compaction.apply",
 			clientId: "owner-client",
 			sessionId: "session-1",
-			payload: { state },
+			payload: { messages: compacted },
 		});
 
 		expect(reply).toMatchObject({
 			ok: true,
 			payload: { updated: true },
 		});
-		expect(updateSessionCompactionState).toHaveBeenCalledWith(
-			"session-1",
-			state,
-		);
+		expect(applySessionCompaction).toHaveBeenCalledWith("session-1", {
+			messages: compacted,
+		});
 		expect(events).toEqual(
 			expect.arrayContaining([
 				expect.objectContaining({
@@ -1966,17 +1937,13 @@ describe("HubServerTransport boundaries", () => {
 		);
 	});
 
-	it("does not publish session updates when compaction sidecar update is stale", async () => {
-		const state = createSessionCompactionState({
-			sourceMessages: [{ role: "user", content: "source" }],
-			compactedMessages: [{ role: "user", content: "summary" }],
-			conversationId: "session-1",
-		});
-		const updateSessionCompactionState = vi
+	it("does not publish session updates when the compaction is not applied", async () => {
+		const compacted = [{ role: "user" as const, content: "summary" }];
+		const applySessionCompaction = vi
 			.fn()
 			.mockResolvedValue({ updated: false });
 		const transport = createTransport({
-			sessionHost: { updateSessionCompactionState },
+			sessionHost: { applySessionCompaction },
 		});
 		const ctx = getContext(transport);
 		const events: HubEventEnvelope[] = [];
@@ -1986,10 +1953,10 @@ describe("HubServerTransport boundaries", () => {
 		const reply = await transport.handleCommand({
 			version: "v1",
 			requestId: "req-compact-stale",
-			command: "session.compaction.update",
+			command: "session.compaction.apply",
 			clientId: "owner-client",
 			sessionId: "session-1",
-			payload: { state },
+			payload: { messages: compacted },
 		});
 
 		expect(reply).toMatchObject({

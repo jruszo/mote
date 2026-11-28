@@ -7,11 +7,6 @@ import {
 	recordCompactionCancelled,
 	type TelemetryCompactionStrategy,
 } from "../../services/telemetry/core-events";
-import {
-	createSessionCompactionState,
-	projectSessionCompactionState,
-	type SessionCompactionState,
-} from "../../session/models/session-compaction";
 import type {
 	CoreCompactionConfig,
 	CoreCompactionContext,
@@ -68,6 +63,11 @@ export interface ContextPipelinePrepareTurnInput {
 export interface ContextPipelinePrepareTurnResult {
 	messages: CoreCompactionContext["messages"];
 	systemPrompt?: string;
+	/**
+	 * The messages are a compaction that replaces the session transcript
+	 * (always true for results of `createContextCompactionPrepareTurn`).
+	 */
+	replaceTranscript?: boolean;
 }
 
 export type ContextPipelinePrepareTurn = (
@@ -711,7 +711,9 @@ export function createContextCompactionPrepareTurn(
 			});
 		}
 
-		return result;
+		// A compaction result replaces the transcript: the session keeps only
+		// the compacted context in memory, and the host records the cut.
+		return result?.messages ? { ...result, replaceTranscript: true } : result;
 	};
 }
 
@@ -769,83 +771,5 @@ export function createImportedHistoryCompactionPrepareTurn(input: {
 			}
 		}
 		return input.next?.(context);
-	};
-}
-
-export function createCompactionStateAwarePrepareTurn(input: {
-	compact?: ContextPipelinePrepareTurn;
-	getState?: () => SessionCompactionState | undefined;
-	/**
-	 * The runtime's provider-request transform (extension message builders +
-	 * `MessageBuilder.buildForApi`), i.e. what produced `context.apiMessages`
-	 * from `context.messages`. Re-compaction swaps in a projected transcript
-	 * and must estimate against its API-safe form, not the raw projection.
-	 */
-	prepareApiMessages: (
-		messages: CoreCompactionContext["messages"],
-	) => Promise<CoreCompactionContext["messages"]>;
-	/**
-	 * Persist a freshly-computed compaction state. `sourceMessages` are the
-	 * exact canonical messages the state's source-prefix hash was computed
-	 * over; hosts must validate projection against these rather than a
-	 * separately derived transcript, which can legally differ mid-turn and
-	 * spuriously reject the write.
-	 */
-	saveState?: (
-		state: SessionCompactionState,
-		sourceMessages: CoreCompactionContext["messages"],
-	) => void | Promise<void>;
-}): ContextPipelinePrepareTurn {
-	return async (context) => {
-		const existingState = input.getState?.();
-		const projectedMessages = existingState
-			? projectSessionCompactionState(existingState, context.messages)
-			: undefined;
-		if (existingState && projectedMessages) {
-			// Re-compaction intentionally starts from the compacted projection plus
-			// canonical tail. This keeps automatic turns bounded without rebuilding a
-			// full-transcript summary every turn; manual `/compact` is the path for a
-			// fresh summary from canonical history.
-			const result = input.compact
-				? await input.compact({
-						...context,
-						messages: projectedMessages,
-						apiMessages: await input.prepareApiMessages(projectedMessages),
-					})
-				: undefined;
-			if (result?.messages) {
-				const systemPrompt = result.systemPrompt ?? existingState.system_prompt;
-				const nextState = createSessionCompactionState({
-					sourceMessages: context.messages,
-					compactedMessages: result.messages,
-					conversationId: context.conversationId,
-					systemPrompt,
-				});
-				await input.saveState?.(nextState, context.messages);
-				return {
-					...result,
-					...(systemPrompt !== undefined ? { systemPrompt } : {}),
-				};
-			}
-			return {
-				messages: projectedMessages,
-				...(result?.systemPrompt !== undefined
-					? { systemPrompt: result.systemPrompt }
-					: existingState.system_prompt !== undefined
-						? { systemPrompt: existingState.system_prompt }
-						: {}),
-			};
-		}
-		const result = input.compact ? await input.compact(context) : undefined;
-		if (result?.messages) {
-			const nextState = createSessionCompactionState({
-				sourceMessages: context.messages,
-				compactedMessages: result.messages,
-				conversationId: context.conversationId,
-				systemPrompt: result.systemPrompt,
-			});
-			await input.saveState?.(nextState, context.messages);
-		}
-		return result;
 	};
 }

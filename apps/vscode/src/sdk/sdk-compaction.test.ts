@@ -1,10 +1,8 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
 
 const createContextCompactionPrepareTurn = vi.fn()
-const createSessionCompactionState = vi.fn((input: unknown) => ({ version: 1, input }))
 vi.mock("@cline/core", () => ({
 	createContextCompactionPrepareTurn: (...args: unknown[]) => createContextCompactionPrepareTurn(...args),
-	createSessionCompactionState: (input: unknown) => createSessionCompactionState(input),
 }))
 
 vi.mock("@/shared/services/Logger", () => ({
@@ -62,16 +60,10 @@ describe("compactSessionMessages", () => {
 			{ mode: "manual" },
 		)
 		expect(compact).toHaveBeenCalledOnce()
-		expect(createSessionCompactionState).toHaveBeenCalledWith({
-			sourceMessages: messages,
-			compactedMessages: [{ role: "user", content: "summary" }],
-			conversationId: "s1",
-			systemPrompt: "rewritten system",
-		})
 		expect(result).toEqual({
 			compacted: true,
 			messages: [{ role: "user", content: "summary" }],
-			compactionState: { version: 1, input: expect.anything() },
+			systemPrompt: "rewritten system",
 		})
 	})
 

@@ -38,8 +38,7 @@ const sessionHost = {
 	listSessions: unusedRuntimeMethod,
 	deleteSession: unusedRuntimeMethod,
 	updateSession: unusedRuntimeMethod,
-	updateSessionCompactionState: unusedRuntimeMethod,
-	readSessionCompactionState: unusedRuntimeMethod,
+	applySessionCompaction: unusedRuntimeMethod,
 	readSessionMessages: unusedRuntimeMethod,
 	dispatchHookEvent: unusedRuntimeMethod,
 } as unknown as RuntimeHost;

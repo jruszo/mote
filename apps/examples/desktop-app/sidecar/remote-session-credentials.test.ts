@@ -74,7 +74,6 @@ function runtime() {
 		readMessages: vi.fn(async () => [
 			{ role: "user", content: "remote message" },
 		]),
-		readSessionCompactionState: vi.fn(async () => undefined),
 		stop: vi.fn(async () => undefined),
 	};
 	ctx.runtimeBindings.set("remote", {
@@ -237,7 +236,9 @@ describe("SSH session credentials and history", () => {
 				action: "start",
 				config: { ...config, sessionId: "shared-id" },
 			});
-			expect(manager.readMessages).toHaveBeenCalledWith("shared-id");
+			expect(manager.readMessages).toHaveBeenCalledWith("shared-id", {
+				view: "active",
+			});
 			expect(manager.start).toHaveBeenCalledWith(
 				expect.objectContaining({
 					initialMessages: [{ role: "user", content: "remote message" }],

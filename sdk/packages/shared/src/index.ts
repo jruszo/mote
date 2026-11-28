@@ -612,15 +612,19 @@ export {
 } from "./session/hook-context";
 export { createSessionId } from "./session/index";
 export type {
+	MessagesFileCompactionRecord,
 	MessagesFileHeader,
+	MessagesFileView,
 	ParsedMessagesFile,
 } from "./session/messages-file";
 export {
 	isMessagesFileName,
 	MESSAGES_FILE_FORMAT_VERSION,
 	MESSAGES_FILE_SUFFIX,
+	MessagesFileReader,
 	messagesFileStem,
 	parseMessagesFile,
+	serializeCompactionRecord,
 	serializeMessageRecord,
 	serializeMessagesFile,
 	serializeMessagesFileHeader,

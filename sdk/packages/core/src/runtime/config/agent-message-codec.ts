@@ -85,9 +85,9 @@ export function messageToAgentMessages(
 	// A message that is already a single tool result needs no id
 	// disambiguation — the suffix only distinguishes the parts of a split
 	// message. Keeping the id verbatim makes restore/persist round-trips
-	// byte-stable; ids feed the compaction source-prefix hash, and a
-	// re-suffixed id silently invalidates saved compaction state (and grows
-	// without bound across restores).
+	// byte-stable: the transcript writer compares persisted records on
+	// resume, and a re-suffixed id would make an unchanged message look
+	// changed (and grow without bound across restores).
 	const isPureToolResult =
 		blocks.length === 1 && blocks[0].type === "tool_result";
 

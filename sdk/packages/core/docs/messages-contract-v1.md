@@ -36,18 +36,37 @@ each tagged with a `type`.
 // Anywhere after the header: the system prompt. The last record wins;
 // `null` clears it.
 {"type": "system_prompt", "system_prompt": "..." | null}
+// A compaction: the `carried` message records right after it are the
+// compacted context (summary plus kept messages) that replaced everything
+// before it. `reason` is `auto`, `manual`, `imported` or `reset`.
+{"type": "compaction", "carried": 3, "ts": "2026-04-22T17:50:00.000Z", "reason": "auto"}
 ```
 
-- The transcript is the `message` records in file order.
+A transcript has two views:
+
+- **History**: every `message` record except the ones a `compaction`
+  record carries, in file order. These are the messages as they were
+  produced; UIs, export and search read this view.
+- **Active context**: the `message` records after the last `compaction`
+  record, carried ones included (the whole file when there is none). This
+  is what the session holds in memory and what a resumed session continues
+  from.
+
 - There is no `updated_at`; use the file's modification time.
 - Readers skip lines that do not parse, so a write interrupted mid-line
   loses at most that record.
-- Writers append new messages. When earlier messages change (rewind,
-  metadata merged into a finished turn), the file is truncated after the
-  last unchanged message and the rest is re-appended, so the file always
-  holds exactly the current transcript.
+- Writers append new messages. When messages of the active context change
+  (rewind, metadata merged into a finished turn), the file is truncated
+  after the last unchanged message and the rest is re-appended. Nothing
+  before the last `compaction` record is ever rewritten.
+- When a carried message itself changes (for example the session was
+  restored to an earlier state), the writer appends a new `compaction`
+  record with reason `reset` instead of rewriting, carrying as many
+  messages as the previous segment held. Nothing written as history is
+  lost, but a restore to older messages can repeat some of them in the
+  history view.
 
-Codec: [`parseMessagesFile` and `serializeMessagesFile`](../../shared/src/session/messages-file.ts)
+Codec: [`parseMessagesFile`, `MessagesFileReader` and `serializeMessagesFile`](../../shared/src/session/messages-file.ts)
 in `@cline/shared`. Producer:
 [`JsonlTranscriptWriter`](../src/session/stores/jsonl-transcript-writer.ts),
 which [`SessionManifestStore`](../src/session/stores/session-manifest-store.ts)

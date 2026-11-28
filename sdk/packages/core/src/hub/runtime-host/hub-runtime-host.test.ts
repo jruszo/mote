@@ -5,7 +5,6 @@ import type {
 } from "@cline/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { version as corePackageVersion } from "../../../package.json";
-import { createSessionCompactionState } from "../../session/models/session-compaction";
 import { SessionSource } from "../../types/common";
 import type { CoreSessionEvent } from "../../types/events";
 import type { HubTransportContext } from "../server/handlers/context";
@@ -1899,13 +1898,11 @@ describe("HubRuntimeHost", () => {
 		});
 	});
 
-	it("records rejected compaction state updates as handled errors", async () => {
+	it("records rejected compactions as handled errors", async () => {
 		const telemetry = { capture: vi.fn() };
-		const state = createSessionCompactionState({
-			sourceMessages: [{ role: "user", content: "source" }],
-			compactedMessages: [{ role: "user", content: "summary" }],
-			conversationId: "sess-1",
-		});
+		const compaction = {
+			messages: [{ role: "user" as const, content: "summary" }],
+		};
 		commandMock.mockResolvedValue({
 			ok: false,
 			error: {
@@ -1921,16 +1918,16 @@ describe("HubRuntimeHost", () => {
 		});
 
 		await expect(
-			host.updateSessionCompactionState(" sess-1 ", state),
+			host.applySessionCompaction(" sess-1 ", compaction),
 		).resolves.toEqual({ updated: false });
 		expect(telemetry.capture).toHaveBeenCalledWith({
 			event: "sdk.error",
 			properties: expect.objectContaining({
 				component: "core",
-				operation: "hub.runtime_host.update_session_compaction_state",
+				operation: "hub.runtime_host.apply_session_compaction",
 				severity: "warn",
 				handled: true,
-				command: "session.compaction.update",
+				command: "session.compaction.apply",
 				sessionId: "sess-1",
 				errorCode: "session_wrong_client",
 				error_message: "Session sess-1 is owned by other-client",
@@ -1938,13 +1935,11 @@ describe("HubRuntimeHost", () => {
 		});
 	});
 
-	it("treats stale compaction state updates as non-error no-ops", async () => {
+	it("treats compactions that were not applied as non-error no-ops", async () => {
 		const telemetry = { capture: vi.fn() };
-		const state = createSessionCompactionState({
-			sourceMessages: [{ role: "user", content: "source" }],
-			compactedMessages: [{ role: "user", content: "summary" }],
-			conversationId: "sess-1",
-		});
+		const compaction = {
+			messages: [{ role: "user" as const, content: "summary" }],
+		};
 		commandMock.mockResolvedValue({
 			ok: true,
 			payload: { updated: false },
@@ -1957,7 +1952,7 @@ describe("HubRuntimeHost", () => {
 		});
 
 		await expect(
-			host.updateSessionCompactionState("sess-1", state),
+			host.applySessionCompaction("sess-1", compaction),
 		).resolves.toEqual({ updated: false });
 		expect(telemetry.capture).not.toHaveBeenCalled();
 	});

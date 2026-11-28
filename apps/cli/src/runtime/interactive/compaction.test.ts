@@ -96,8 +96,9 @@ describe("compactInteractiveMessages", () => {
 			messages,
 		});
 		expect(compact).toHaveBeenCalledOnce();
-		expect(result.canonicalMessages).toEqual(messages);
-		expect(result.compactionState?.source_message_count).toBe(3);
+		expect(result.compaction?.messages).toEqual([
+			{ role: "user", content: "summary" },
+		]);
 	});
 
 	it("resolves manual compaction provider config from persisted OAuth settings", () => {
@@ -173,9 +174,8 @@ describe("compactInteractiveMessages", () => {
 		});
 
 		expect(compact).toHaveBeenCalledTimes(1);
-		expect(result.compacted).toBe(true);
-		expect(result.canonicalMessages).toEqual(messages);
-		expect(result.compactionState?.messages).toEqual([messages[0]]);
+		expect(result.compaction).toBeDefined();
+		expect(result.compaction?.messages).toEqual([messages[0]]);
 	});
 
 	it("uses 90 percent of legacy contextWindow for manual compaction", async () => {
@@ -205,9 +205,8 @@ describe("compactInteractiveMessages", () => {
 		});
 
 		expect(compact).toHaveBeenCalledTimes(1);
-		expect(result.compacted).toBe(true);
-		expect(result.canonicalMessages).toEqual(messages);
-		expect(result.compactionState?.messages).toEqual([messages[0]]);
+		expect(result.compaction).toBeDefined();
+		expect(result.compaction?.messages).toEqual([messages[0]]);
 	});
 
 	it("uses a useful target budget for manual compaction", async () => {
@@ -233,7 +232,8 @@ describe("compactInteractiveMessages", () => {
 			messages,
 		});
 
-		const compactedMessages = result.compactionState?.messages ?? [];
+		const compactedMessages: Array<{ content: unknown }> =
+			result.compaction?.messages ?? [];
 		const compactedTextLength = compactedMessages.reduce(
 			(total, message) =>
 				total +
@@ -241,8 +241,7 @@ describe("compactInteractiveMessages", () => {
 			0,
 		);
 
-		expect(result.compacted).toBe(true);
-		expect(result.canonicalMessages).toEqual(messages);
+		expect(result.compaction).toBeDefined();
 		expect(compactedMessages.length).toBeGreaterThan(1);
 		expect(compactedMessages.length).toBeLessThan(messages.length);
 		expect(compactedTextLength).toBeGreaterThan(1_000);
@@ -285,10 +284,9 @@ describe("compactInteractiveMessages", () => {
 			messages,
 		});
 
-		expect(result.compacted).toBe(true);
-		expect(result.canonicalMessages).toEqual(messages);
-		expect(result.compactionState?.messages).toHaveLength(messages.length);
-		expect(result.compactionState?.messages[0]?.content).toBe(
+		expect(result.compaction).toBeDefined();
+		expect(result.compaction?.messages).toHaveLength(messages.length);
+		expect(result.compaction?.messages[0]?.content).toBe(
 			"same count but content should be trimmed",
 		);
 	});

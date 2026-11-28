@@ -5,7 +5,7 @@ import {
 	readFileSync,
 	writeFileSync,
 } from "node:fs";
-import { readFile, rm } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type * as LlmsProviders from "@cline/llms";
 import type { BasicLogger } from "@cline/shared";
@@ -22,26 +22,11 @@ import type {
 	SessionPersistenceAdapter,
 } from "../../types/session";
 import {
-	parseSessionCompactionState,
-	type SessionCompactionState,
-	SessionCompactionStateSchema,
-} from "../models/session-compaction";
-import {
 	type SessionManifest,
 	SessionManifestSchema,
 } from "../models/session-manifest";
 import type { SessionRow } from "../models/session-row";
-import { writeFileAtomic } from "./atomic-file";
 import { JsonlTranscriptWriter } from "./jsonl-transcript-writer";
-
-function isNotFoundError(error: unknown): boolean {
-	return (
-		typeof error === "object" &&
-		error !== null &&
-		"code" in error &&
-		error.code === "ENOENT"
-	);
-}
 
 function isSafeSessionArtifactId(sessionId: string): boolean {
 	return (
@@ -87,9 +72,25 @@ function sessionRowFromManifest(
 	};
 }
 
+/** A compaction to record in a session transcript. */
+export interface SessionTranscriptCompaction {
+	/**
+	 * The active context being replaced, persisted first so the history
+	 * keeps everything said before the cut.
+	 */
+	messages: LlmsProviders.MessageWithMetadata[];
+	/** The compacted context that replaces it. */
+	compacted: LlmsProviders.MessageWithMetadata[];
+	systemPrompt?: string;
+	/** What triggered it, e.g. `auto`, `manual`, `imported`. */
+	reason?: string;
+}
+
 interface PendingSessionMessageWrite {
 	messages: LlmsProviders.MessageWithMetadata[];
 	systemPrompt?: string;
+	/** Set for a compaction, which is never coalesced with other writes. */
+	compaction?: SessionTranscriptCompaction;
 	waiters: Array<{
 		resolve: () => void;
 		reject: (error: unknown) => void;
@@ -97,8 +98,8 @@ interface PendingSessionMessageWrite {
 }
 
 interface SessionMessageWriteState {
-	/** Latest request that arrived while a write was in flight. */
-	next?: PendingSessionMessageWrite;
+	/** Writes that arrived while one was in flight, in order. */
+	queue: PendingSessionMessageWrite[];
 }
 
 export class SessionManifestStore {
@@ -236,36 +237,60 @@ export class SessionManifestStore {
 	}
 
 	/**
-	 * Persist the full transcript. Writes are coalesced per session: while one
-	 * write (and its upload) is in flight, later requests replace the pending
-	 * payload instead of queueing behind it, so a long run builds at most one
-	 * serialized transcript at a time and skips snapshots that a newer one
-	 * already supersedes. Each returned promise settles once a write carrying
-	 * that request's messages, or a newer set, has finished.
+	 * Persist the session's active context (see `JsonlTranscriptWriter`).
+	 * Writes are coalesced per session: while one write (and its upload) is in
+	 * flight, a later request replaces a queued plain write instead of
+	 * queueing behind it, so a long run builds at most one serialized
+	 * transcript at a time and skips snapshots that a newer one already
+	 * supersedes. Each returned promise settles once a write carrying that
+	 * request's messages, or a newer set, has finished.
 	 */
 	persistSessionMessages(
 		sessionId: string,
 		messages: LlmsProviders.MessageWithMetadata[],
 		systemPrompt?: string,
 	): Promise<void> {
+		return this.enqueueMessageWrite(sessionId, { messages, systemPrompt });
+	}
+
+	/**
+	 * Record a compaction: the transcript keeps `messages` as history and
+	 * `compacted` becomes the active context later writes are relative to.
+	 * Ordered with message writes and never coalesced away.
+	 */
+	persistSessionCompaction(
+		sessionId: string,
+		compaction: SessionTranscriptCompaction,
+	): Promise<void> {
+		return this.enqueueMessageWrite(sessionId, {
+			messages: compaction.messages,
+			systemPrompt: compaction.systemPrompt,
+			compaction,
+		});
+	}
+
+	private enqueueMessageWrite(
+		sessionId: string,
+		request: Omit<PendingSessionMessageWrite, "waiters">,
+	): Promise<void> {
 		return new Promise<void>((resolve, reject) => {
 			const waiter = { resolve, reject };
 			const inFlight = this.messageWrites.get(sessionId);
 			if (inFlight) {
-				if (inFlight.next) {
-					inFlight.next.messages = messages;
-					inFlight.next.systemPrompt = systemPrompt;
-					inFlight.next.waiters.push(waiter);
+				const last = inFlight.queue.at(-1);
+				if (last && !last.compaction && !request.compaction) {
+					last.messages = request.messages;
+					last.systemPrompt = request.systemPrompt;
+					last.waiters.push(waiter);
 				} else {
-					inFlight.next = { messages, systemPrompt, waiters: [waiter] };
+					inFlight.queue.push({ ...request, waiters: [waiter] });
 				}
 				return;
 			}
-			const state: SessionMessageWriteState = {};
+			const state: SessionMessageWriteState = { queue: [] };
 			this.messageWrites.set(sessionId, state);
 			void this.drainMessageWrites(sessionId, state, {
-				messages,
-				systemPrompt,
+				...request,
 				waiters: [waiter],
 			});
 		});
@@ -280,17 +305,12 @@ export class SessionManifestStore {
 		try {
 			while (job) {
 				try {
-					await this.writeSessionMessages(
-						sessionId,
-						job.messages,
-						job.systemPrompt,
-					);
+					await this.writeSessionMessages(sessionId, job);
 					for (const waiter of job.waiters) waiter.resolve();
 				} catch (error) {
 					for (const waiter of job.waiters) waiter.reject(error);
 				}
-				job = state.next;
-				state.next = undefined;
+				job = state.queue.shift();
 			}
 		} finally {
 			this.messageWrites.delete(sessionId);
@@ -299,21 +319,29 @@ export class SessionManifestStore {
 
 	private async writeSessionMessages(
 		sessionId: string,
-		messages: LlmsProviders.MessageWithMetadata[],
-		systemPrompt?: string,
+		job: PendingSessionMessageWrite,
 	): Promise<void> {
 		const row = await this.resolveSessionRow(sessionId);
 		const path =
 			typeof row.messagesPath === "string" && row.messagesPath.trim().length > 0
 				? row.messagesPath
 				: this.artifacts.sessionMessagesPath(sessionId);
-		this.transcriptWriter.write({
+		const input = {
 			path,
 			header: messagesFileHeaderFromContext(resolveMessagesFileContext(row)),
-			messages,
-			systemPrompt,
+			messages: job.messages,
+			systemPrompt: job.systemPrompt,
 			normalize: normalizeStoredMessageForPersistence,
-		});
+		};
+		if (job.compaction) {
+			this.transcriptWriter.compact({
+				...input,
+				compacted: job.compaction.compacted,
+				reason: job.compaction.reason,
+			});
+		} else {
+			this.transcriptWriter.write(input);
+		}
 		if (!this.messagesArtifactUploader) {
 			return;
 		}
@@ -336,69 +364,6 @@ export class SessionManifestStore {
 				error,
 			});
 		}
-	}
-
-	private resolveCompactionPath(sessionId: string): string {
-		const { manifest } = this.readManifestFile(sessionId);
-		return (
-			manifest?.compaction_path?.trim() ||
-			this.artifacts.sessionCompactionPath(sessionId)
-		);
-	}
-
-	private updateCompactionPath(
-		sessionId: string,
-		path: string | undefined,
-	): void {
-		const manifestFile = this.readManifestFile(sessionId);
-		if (!manifestFile.manifest) {
-			return;
-		}
-		if (manifestFile.manifest.compaction_path === path) {
-			return;
-		}
-		this.writeSessionManifest(manifestFile.path, {
-			...manifestFile.manifest,
-			compaction_path: path,
-		});
-	}
-
-	async readSessionCompactionState(
-		sessionId: string,
-	): Promise<SessionCompactionState | undefined> {
-		const path = this.resolveCompactionPath(sessionId);
-		try {
-			return parseSessionCompactionState(
-				JSON.parse(await readFile(path, "utf8")) as unknown,
-			);
-		} catch (error) {
-			if (isNotFoundError(error)) {
-				return undefined;
-			}
-			this.logger?.debug("Ignoring invalid session compaction state", {
-				sessionId,
-				path,
-				error,
-				recovery:
-					"Canonical history is unchanged; deleting the sidecar is safe.",
-			});
-			return undefined;
-		}
-	}
-
-	async persistSessionCompactionState(
-		sessionId: string,
-		state: SessionCompactionState,
-	): Promise<void> {
-		const path = this.resolveCompactionPath(sessionId);
-		const payload = SessionCompactionStateSchema.parse(state);
-		await writeFileAtomic(path, `${JSON.stringify(payload, null, 2)}\n`);
-		this.updateCompactionPath(sessionId, path);
-	}
-
-	async deleteSessionCompactionState(sessionId: string): Promise<void> {
-		await rm(this.resolveCompactionPath(sessionId), { force: true });
-		this.updateCompactionPath(sessionId, undefined);
 	}
 
 	appendStaleSessionHookLog(

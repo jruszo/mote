@@ -1,3 +1,4 @@
+import type * as LlmsProviders from "@cline/llms";
 import type { BasicLogger, ITelemetryService } from "@cline/shared";
 import {
 	ClineCoreAutomationController,
@@ -38,6 +39,7 @@ import { createRuntimeHost } from "./runtime/host/host";
 import type {
 	McpAppsRuntimeService,
 	PendingPromptsServiceApi,
+	ReadSessionMessagesOptions,
 	RuntimeHost,
 	RuntimeHostSubscribeOptions,
 	SessionConnectionRuntimeService,
@@ -502,24 +504,20 @@ export class ClineCore {
 	update: RuntimeHost["updateSession"] = (...args) =>
 		this.host.updateSession(...args);
 	/**
-	 * Stores the compacted working-context state for an existing session.
+	 * Replaces a session's active context with a compaction of it (manual
+	 * `/compact`). The transcript keeps the replaced context as history.
 	 */
-	updateSessionCompactionState: RuntimeHost["updateSessionCompactionState"] = (
-		...args
-	) => this.host.updateSessionCompactionState(...args);
+	applySessionCompaction: RuntimeHost["applySessionCompaction"] = (...args) =>
+		this.host.applySessionCompaction(...args);
 	/**
-	 * Reads the compacted working-context sidecar for a session, if one exists.
-	 */
-	readSessionCompactionState: RuntimeHost["readSessionCompactionState"] = (
-		...args
-	) => this.host.readSessionCompactionState(...args);
-	/**
-	 * Reads the canonical message history for a session.
+	 * Reads a session's persisted transcript in the model/replay
+	 * representation. The default `history` view is every message as
+	 * produced; `{ view: "active" }` is the context after the last compaction,
+	 * which is what resume, fork and compaction start from.
 	 *
-	 * This is the model/replay representation used by resume, fork, and
-	 * compaction. Provider-owned model-tool activity remains observational
-	 * metadata here. Use {@link readDisplayMessages} for a UI transcript with
-	 * that activity projected into ordinary tool blocks.
+	 * Provider-owned model-tool activity remains observational metadata here.
+	 * Use {@link readDisplayMessages} for a UI transcript with that activity
+	 * projected into ordinary tool blocks.
 	 *
 	 * @example
 	 * ```ts
@@ -547,20 +545,26 @@ export class ClineCore {
 	}
 
 	/**
-	 * Reads message history for a session, preferring the live in-memory
+	 * Reads a session's active context, preferring the live in-memory
 	 * conversation when the session is still resident in this host.
 	 *
 	 * The persisted transcript only catches up at assistant-message/turn
 	 * boundaries, so `readMessages` can miss an in-flight (or just-aborted)
 	 * turn. Use this when the current conversation matters — e.g. seeding a
 	 * replacement session during a plan/act mode switch. Falls back to the
-	 * persisted transcript when the session is not resident or the host does
-	 * not track live sessions.
+	 * persisted active context when the session is not resident or the host
+	 * does not track live sessions. `{ view: "history" }` reads the whole
+	 * history the same way, with any resident messages not persisted yet.
 	 */
-	readLiveMessages: RuntimeHost["readSessionMessages"] = (sessionId) =>
+	readLiveMessages = (
+		sessionId: string,
+		options?: ReadSessionMessagesOptions,
+	): Promise<LlmsProviders.MessageWithMetadata[]> =>
 		this.host.readLiveSessionMessages
-			? this.host.readLiveSessionMessages(sessionId)
-			: this.host.readSessionMessages(sessionId);
+			? this.host.readLiveSessionMessages(sessionId, options)
+			: this.host.readSessionMessages(sessionId, {
+					view: options?.view ?? "active",
+				});
 
 	async restore(input: RestoreInput): Promise<RestoreResult> {
 		const normalizedStart = input.start

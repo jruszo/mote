@@ -106,8 +106,7 @@ import {
 import { projectSessionEvent } from "./handlers/session-event-projector";
 import {
 	handleSessionAttach,
-	handleSessionCompactionGet,
-	handleSessionCompactionUpdate,
+	handleSessionCompactionApply,
 	handleSessionCreate,
 	handleSessionDelete,
 	handleSessionDetach,
@@ -1061,8 +1060,6 @@ export class HubServerTransport implements NativeHubTransport {
 				return await handleSessionGet(this.ctx, envelope);
 			case "session.messages":
 				return await handleSessionMessages(this.ctx, envelope);
-			case "session.compaction.get":
-				return await handleSessionCompactionGet(this.ctx, envelope);
 			case "session.list": {
 				const reply = await handleSessionList(this.ctx, envelope);
 				return {
@@ -1090,8 +1087,8 @@ export class HubServerTransport implements NativeHubTransport {
 				return await handleSessionMcpAppsReadResource(this.ctx, envelope);
 			case "session.mcp_apps.call_tool":
 				return await handleSessionMcpAppsCallTool(this.ctx, envelope);
-			case "session.compaction.update":
-				return await handleSessionCompactionUpdate(this.ctx, envelope);
+			case "session.compaction.apply":
+				return await handleSessionCompactionApply(this.ctx, envelope);
 			case "session.pending_prompts":
 				return await handleSessionPendingPrompts(this.ctx, envelope);
 			case "session.steer_first_pending_prompt":

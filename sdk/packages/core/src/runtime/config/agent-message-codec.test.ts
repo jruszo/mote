@@ -327,10 +327,8 @@ describe("agent message codec", () => {
 
 	it("keeps tool result message ids stable across restore/persist round-trips", () => {
 		// Regression: the tool-id suffix used to be re-appended on every
-		// conversion, so each agent.restore() mutated the id. Ids feed the
-		// compaction source-prefix hash, so the drift silently invalidated
-		// saved compaction state and the model kept receiving the full
-		// transcript after a successful /compact.
+		// conversion, so each agent.restore() mutated the id, and a persisted
+		// message looked changed on every resume.
 		const persisted = {
 			id: "msg_result_1",
 			role: "user" as const,

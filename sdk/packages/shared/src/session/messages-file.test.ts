@@ -5,6 +5,7 @@ import {
 	isMessagesFileName,
 	messagesFileStem,
 	parseMessagesFile,
+	serializeCompactionRecord,
 	serializeMessageRecord,
 	serializeMessagesFile,
 	serializeSystemPromptRecord,
@@ -33,6 +34,7 @@ describe("parseMessagesFile", () => {
 				sessionId: "s1",
 				origin: { source: "cli" },
 			},
+			compactions: 0,
 		});
 	});
 
@@ -103,5 +105,47 @@ describe("messages file names", () => {
 		expect(messagesFilePath("/tmp/s", "s1")).toBe(
 			join("/tmp/s", "s1.messages.jsonl"),
 		);
+	});
+});
+
+describe("compaction records", () => {
+	const summary = { role: "user", content: "summary of earlier work" };
+	const later = { role: "assistant", content: "after compaction" };
+	const compacted =
+		serializeMessagesFile({ header: {}, messages: [user, assistant] }) +
+		serializeCompactionRecord({ carried: 2, reason: "auto" }) +
+		serializeMessageRecord(summary) +
+		serializeMessageRecord(assistant) +
+		serializeMessageRecord(later);
+
+	it("reads history without the carried copies", () => {
+		expect(parseMessagesFile(compacted)?.messages).toEqual([
+			user,
+			assistant,
+			later,
+		]);
+	});
+
+	it("reads the active context from the last compaction on", () => {
+		const twice =
+			compacted +
+			serializeCompactionRecord({ carried: 1 }) +
+			serializeMessageRecord(summary);
+		expect(parseMessagesFile(twice, { view: "active" })).toMatchObject({
+			messages: [summary],
+			compactions: 2,
+		});
+		expect(parseMessagesFile(compacted, { view: "active" })?.messages).toEqual([
+			summary,
+			assistant,
+			later,
+		]);
+	});
+
+	it("treats a file without compaction as its own active context", () => {
+		const plain = serializeMessagesFile({ header: {}, messages: [user] });
+		expect(parseMessagesFile(plain, { view: "active" })?.messages).toEqual([
+			user,
+		]);
 	});
 });

@@ -110,7 +110,7 @@ import {
 	isSyntheticSdkUserMessage,
 	type SdkUserMessage,
 } from "./sdk-user-message-mapping"
-import { readCurrentMessages } from "./session-host"
+import { readHistoryMessages } from "./session-host"
 import { buildDisabledWorkflowNames, expandSlashCommands } from "./slash-command-expansion"
 import { StatePostDebouncer } from "./state-post-debouncer"
 import { createTaskProxy, type TaskProxy } from "./task-proxy"
@@ -1647,7 +1647,7 @@ export class Controller {
 	 * Manually compact (condense) the active task's conversation. Triggered by
 	 * the compact button and the `/compact` (alias `/smol`) slash command.
 	 * Mirrors the CLI's `/compact` local command: runs an SDK manual compaction
-	 * and persists the compaction sidecar so the model's working context is
+	 * of the active context and applies it, so the model's working context is
 	 * reduced on the next turn and later resumes.
 	 */
 	async compactTask(): Promise<void> {
@@ -1822,7 +1822,7 @@ export class Controller {
 		let tempHost: VscodeSessionHost | undefined
 		const sessionHost = activeSession?.sdkHost ?? (tempHost = await this.createRemoteConfigAwareSessionHost())
 		try {
-			sdkMessages = (await readCurrentMessages(sessionHost, sourceSessionId)) as SdkUserMessage[]
+			sdkMessages = (await readHistoryMessages(sessionHost, sourceSessionId)) as SdkUserMessage[]
 			const sdkTargetIndex = findSdkUserMessageIndexByOrdinal(sdkMessages, userOrdinal)
 			if (sdkTargetIndex === -1) {
 				throw new Error("Could not map edited message to the conversation history")
@@ -2113,7 +2113,7 @@ export class Controller {
 			const sessionHost = activeSession?.sdkHost ?? (tempHost = await this.createRemoteConfigAwareSessionHost())
 			const [sessionRecord, sdkMessages] = await Promise.all([
 				sessionHost.get(sessionId),
-				readCurrentMessages(sessionHost, sessionId) as Promise<SdkUserMessage[]>,
+				readHistoryMessages(sessionHost, sessionId) as Promise<SdkUserMessage[]>,
 			])
 			const sdkIndex = findSdkUserMessageIndexByOrdinal(sdkMessages, userOrdinal)
 			if (sdkIndex === -1) {

@@ -23,12 +23,13 @@ import {
 	type PendingPromptsDeleteInput,
 	type PendingPromptsListInput,
 	type PendingPromptsUpdateInput,
+	type ReadSessionMessagesOptions,
 	RemoteRuntimeHost,
 	type RestoreInput,
 	type RestoreResult,
 	type SendSessionInput,
 	type SessionAccumulatedUsage,
-	type SessionCompactionState,
+	type SessionCompactionInput,
 	type SessionHistoryRecord,
 	type SessionPendingPrompt,
 	type SessionRecord,
@@ -414,19 +415,19 @@ export class CloudSessionHost implements SdkSessionHost {
 		return unsupported("Deleting the sandbox conversation")
 	}
 
-	async readMessages(sessionId: string): Promise<SdkInitialMessages> {
+	async readMessages(sessionId: string, options?: ReadSessionMessagesOptions): Promise<SdkInitialMessages> {
 		if (!this.innerSessionId) {
 			return []
 		}
-		return (await this.host.readSessionMessages(this.toInner(sessionId))) as SdkInitialMessages
+		return (await this.host.readSessionMessages(this.toInner(sessionId), options)) as SdkInitialMessages
 	}
 
-	async readLiveMessages(sessionId: string): Promise<SdkInitialMessages> {
-		return this.readMessages(sessionId)
+	async readLiveMessages(sessionId: string, options?: ReadSessionMessagesOptions): Promise<SdkInitialMessages> {
+		return this.readMessages(sessionId, { view: options?.view ?? "active" })
 	}
 
-	async updateSessionCompactionState(sessionId: string, state: SessionCompactionState): Promise<{ updated: boolean }> {
-		return this.host.updateSessionCompactionState(this.toInner(sessionId), state)
+	async applySessionCompaction(sessionId: string, input: SessionCompactionInput): Promise<{ updated: boolean }> {
+		return this.host.applySessionCompaction(this.toInner(sessionId), input)
 	}
 
 	async restore(_input: RestoreInput): Promise<RestoreResult> {

@@ -5,10 +5,6 @@ import { SdkCompactionCoordinator, type SdkCompactionCoordinatorOptions } from "
 
 vi.mock("@cline/core", () => ({
 	createContextCompactionPrepareTurn: vi.fn(),
-	createSessionCompactionState: vi.fn((input: { compactedMessages: unknown[] }) => ({
-		version: 1,
-		messages: input.compactedMessages,
-	})),
 }))
 
 const mockCreateContextCompactionPrepareTurn = createContextCompactionPrepareTurn as unknown as ReturnType<typeof vi.fn>
@@ -70,7 +66,7 @@ describe("SdkCompactionCoordinator", () => {
 
 	it("reports unsupported runtime without running compaction", async () => {
 		const activeSession = makeActiveSession()
-		;(activeSession.sdkHost as Partial<typeof activeSession.sdkHost>).updateSessionCompactionState = undefined
+		;(activeSession.sdkHost as Partial<typeof activeSession.sdkHost>).applySessionCompaction = undefined
 		const { coordinator, options } = makeCoordinator({ activeSession })
 
 		await coordinator.compactTask()
@@ -108,7 +104,7 @@ describe("SdkCompactionCoordinator", () => {
 		await coordinator.compactTask()
 
 		expect(options.rebuilds.runExclusive).toHaveBeenCalledOnce()
-		expect(activeSession.sdkHost.updateSessionCompactionState).toHaveBeenCalled()
+		expect(activeSession.sdkHost.applySessionCompaction).toHaveBeenCalled()
 	})
 
 	it("does not compact a different session installed while waiting for the mutex", async () => {
@@ -140,13 +136,12 @@ describe("SdkCompactionCoordinator", () => {
 		await coordinator.compactTask()
 
 		expect(activeSession.sdkHost.readMessages).not.toHaveBeenCalled()
-		expect(rebuiltSession.sdkHost.updateSessionCompactionState).toHaveBeenCalledWith("old-session", {
-			version: 1,
+		expect(rebuiltSession.sdkHost.applySessionCompaction).toHaveBeenCalledWith("old-session", {
 			messages: [{ role: "user", content: "summary" }],
 		})
 	})
 
-	it("compacts and persists the sidecar without rebuilding the session", async () => {
+	it("compacts and applies the compaction without rebuilding the session", async () => {
 		const activeSession = makeActiveSession()
 		activeSession.sdkHost.readMessages.mockResolvedValueOnce([
 			{ role: "user", content: "1" },
@@ -160,8 +155,7 @@ describe("SdkCompactionCoordinator", () => {
 
 		await coordinator.compactTask()
 
-		expect(activeSession.sdkHost.updateSessionCompactionState).toHaveBeenCalledWith("old-session", {
-			version: 1,
+		expect(activeSession.sdkHost.applySessionCompaction).toHaveBeenCalledWith("old-session", {
 			messages: [{ role: "user", content: "summary" }],
 		})
 		expect(options.sessions.startNewSession).not.toHaveBeenCalled()
@@ -215,13 +209,13 @@ describe("SdkCompactionCoordinator", () => {
 
 		await coordinator.compactTask()
 
-		expect(activeSession.sdkHost.updateSessionCompactionState).toHaveBeenCalled()
+		expect(activeSession.sdkHost.applySessionCompaction).toHaveBeenCalled()
 		expect(options.messages.appendAndEmit).not.toHaveBeenCalled()
 	})
 
 	it("does not report success when sidecar persistence fails", async () => {
 		const activeSession = makeActiveSession()
-		activeSession.sdkHost.updateSessionCompactionState.mockResolvedValueOnce({ updated: false })
+		activeSession.sdkHost.applySessionCompaction.mockResolvedValueOnce({ updated: false })
 		const { coordinator, options } = makeCoordinator({ activeSession })
 		mockCreateContextCompactionPrepareTurn.mockReturnValueOnce(
 			vi.fn().mockResolvedValue({ messages: [{ role: "user", content: "summary" }] }),
@@ -270,8 +264,7 @@ describe("SdkCompactionCoordinator", () => {
 		expect(resumedHost.start).toHaveBeenCalledWith(
 			expect.objectContaining({ config: expect.objectContaining({ sessionId: "history-task" }), interactive: true }),
 		)
-		expect(resumedHost.updateSessionCompactionState).toHaveBeenCalledWith("history-task", {
-			version: 1,
+		expect(resumedHost.applySessionCompaction).toHaveBeenCalledWith("history-task", {
 			messages: [{ role: "user", content: "summary" }],
 		})
 		expect(resumedHost.stop).toHaveBeenCalledWith("history-task")
@@ -338,8 +331,7 @@ describe("SdkCompactionCoordinator", () => {
 		await coordinator.compactTask()
 
 		expect(options.sessions.startNewSession).not.toHaveBeenCalled()
-		expect(liveSession.sdkHost.updateSessionCompactionState).toHaveBeenCalledWith("history-task", {
-			version: 1,
+		expect(liveSession.sdkHost.applySessionCompaction).toHaveBeenCalledWith("history-task", {
 			messages: [{ role: "user", content: "summary" }],
 		})
 		expect(options.sessions.endActiveSession).not.toHaveBeenCalled()
@@ -362,7 +354,7 @@ describe("SdkCompactionCoordinator", () => {
 		await coordinator.compactTask()
 
 		expect(mockCreateContextCompactionPrepareTurn).toHaveBeenCalledOnce()
-		expect(resumedHost.updateSessionCompactionState).toHaveBeenCalledWith(
+		expect(resumedHost.applySessionCompaction).toHaveBeenCalledWith(
 			"history-task",
 			expect.objectContaining({ messages: expect.any(Array) }),
 		)
@@ -460,7 +452,7 @@ function makeSessionHost() {
 			sessionId: input.config?.sessionId ?? "resumed-session",
 		})),
 		readMessages: vi.fn().mockResolvedValue([{ role: "user", content: "1" }]),
-		updateSessionCompactionState: vi.fn().mockResolvedValue({ updated: true }),
+		applySessionCompaction: vi.fn().mockResolvedValue({ updated: true }),
 		send: vi.fn(),
 		abort: vi.fn().mockResolvedValue(undefined),
 		stop: vi.fn().mockResolvedValue(undefined),

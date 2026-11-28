@@ -1,0 +1,114 @@
+{
+  "label": "windowed-2000",
+  "runtime": "bun 1.4.2",
+  "options": {
+    "turns": 2000,
+    "deltas": 150,
+    "deltaChars": 24,
+    "toolChars": 30000,
+    "persist": true,
+    "maxInputTokens": 200000
+  },
+  "runs": [
+    {
+      "wallMs": 2523,
+      "peakHeapUsedMB": 483.1,
+      "peakRssMB": 483.1,
+      "retainedHeapMB": 475,
+      "liveGrowthMB": 257.6,
+      "baselineHeapMB": 200.1,
+      "earlyTurnMs": 1.7,
+      "lateTurnMs": 1.2,
+      "heapCurveMB": [
+        292,
+        322,
+        342,
+        364.4,
+        382.7,
+        406.6,
+        424.5,
+        444.8,
+        469.3
+      ],
+      "persistedFileBytes": 90475028,
+      "transcriptMessages": 56,
+      "historyMessages": 4000,
+      "compactions": 58
+    },
+    {
+      "wallMs": 2486,
+      "peakHeapUsedMB": 484.2,
+      "peakRssMB": 484.2,
+      "retainedHeapMB": 478.3,
+      "liveGrowthMB": 257.7,
+      "baselineHeapMB": 199.6,
+      "earlyTurnMs": 1.7,
+      "lateTurnMs": 1.1,
+      "heapCurveMB": [
+        292.7,
+        318.5,
+        338.6,
+        362.2,
+        380.7,
+        402.3,
+        420.9,
+        446,
+        468.6
+      ],
+      "persistedFileBytes": 90475028,
+      "transcriptMessages": 56,
+      "historyMessages": 4000,
+      "compactions": 58
+    },
+    {
+      "wallMs": 2458,
+      "peakHeapUsedMB": 485.1,
+      "peakRssMB": 485.1,
+      "retainedHeapMB": 475.2,
+      "liveGrowthMB": 257.6,
+      "baselineHeapMB": 199.6,
+      "earlyTurnMs": 1.7,
+      "lateTurnMs": 1.1,
+      "heapCurveMB": [
+        292.5,
+        318.9,
+        341.8,
+        365,
+        383.3,
+        404.6,
+        423.6,
+        446.6,
+        469.3
+      ],
+      "persistedFileBytes": 90475028,
+      "transcriptMessages": 56,
+      "historyMessages": 4000,
+      "compactions": 58
+    }
+  ],
+  "median": {
+    "wallMs": 2486,
+    "peakHeapUsedMB": 484.2,
+    "peakRssMB": 484.2,
+    "retainedHeapMB": 475.2,
+    "liveGrowthMB": 257.6,
+    "baselineHeapMB": 199.6,
+    "earlyTurnMs": 1.7,
+    "lateTurnMs": 1.1,
+    "heapCurveMB": [
+      292.7,
+      318.5,
+      338.6,
+      362.2,
+      380.7,
+      402.3,
+      420.9,
+      446,
+      468.6
+    ],
+    "persistedFileBytes": 90475028,
+    "transcriptMessages": 56,
+    "historyMessages": 4000,
+    "compactions": 58
+  }
+}

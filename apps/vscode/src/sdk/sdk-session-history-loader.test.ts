@@ -34,7 +34,7 @@ describe("SdkSessionHistoryLoader", () => {
 
 		const result = await new SdkSessionHistoryLoader().loadInitialMessages(reader, "task-1")
 
-		expect(reader.readMessages).toHaveBeenCalledWith("task-1")
+		expect(reader.readMessages).toHaveBeenCalledWith("task-1", { view: "active" })
 		expect(getSavedApiConversationHistory).not.toHaveBeenCalled()
 		expect(result).toEqual([
 			expect.objectContaining({ role: "assistant" }),

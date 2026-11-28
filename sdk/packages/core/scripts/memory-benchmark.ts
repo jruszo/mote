@@ -8,9 +8,11 @@
  * that returns a large result, and persists the transcript through the real
  * `SessionManifestStore` the way the local runtime host does on every
  * `iteration_end`. Auto-compaction is enabled with the basic strategy so the
- * per-turn token estimation runs, but no model limit is configured, so it
- * never actually compacts: the transcript grows for the whole run, which is
- * the long-task case this benchmark exists for.
+ * per-turn token estimation runs. By default no model limit is configured, so
+ * it never actually compacts: the transcript grows for the whole run, which
+ * is the long-task case this benchmark exists for. With `--max-input-tokens`
+ * the model has that input limit, compaction runs whenever the context fills
+ * up, and each compaction is recorded in the transcript as the host does.
  *
  * Usage (from sdk/packages/core, after `bun run build:sdk`):
  *   bun scripts/memory-benchmark.ts [options]
@@ -22,6 +24,9 @@
  *   --delta-chars <n>   Characters per text delta (default 24)
  *   --tool-chars <n>    Characters per tool result (default 30000)
  *   --no-persist        Skip per-iteration transcript persistence
+ *   --max-input-tokens <n>
+ *                       Give the model this input limit so auto-compaction
+ *                       runs (default: no limit, never compacts)
  *   --runs <n>          Isolated runs; the median is reported (default 3)
  *   --label <text>      Label stored in the result (default "run")
  *   --out <file>        Write the JSON result to this file
@@ -63,6 +68,8 @@ interface BenchmarkOptions {
 	persist: boolean;
 	/** Write a heap snapshot here after the run (Bun only). */
 	heapSnapshotPath?: string;
+	/** Model input limit; set to make auto-compaction run. */
+	maxInputTokens?: number;
 }
 
 interface RunMetrics {
@@ -79,7 +86,12 @@ interface RunMetrics {
 	/** Heap used at the end of each 10% of the run, in MB. */
 	heapCurveMB: number[];
 	persistedFileBytes: number;
+	/** Messages held in memory at the end (the active context). */
 	transcriptMessages: number;
+	/** Messages in the persisted history. */
+	historyMessages: number;
+	/** Compaction records in the persisted transcript. */
+	compactions: number;
 }
 
 interface BenchmarkResult {
@@ -239,17 +251,43 @@ async function runOnce(options: BenchmarkOptions): Promise<RunMetrics> {
 		systemPrompt: "You are a benchmark agent.",
 		maxIterations: options.turns + 5,
 		tools: [tool],
+		...(options.maxInputTokens
+			? {
+					knownModels: {
+						"claude-benchmark": {
+							id: "claude-benchmark",
+							maxInputTokens: options.maxInputTokens,
+						},
+					},
+				}
+			: {}),
 	};
 	const prepareTurn = createContextCompactionPrepareTurn({
 		...config,
 		compaction: { enabled: true, strategy: "basic" },
 	});
-	const session = new SessionRuntime({ ...config, prepareTurn } as never, {
-		createAgentRuntimeImpl: (runtimeConfig) =>
-			createAgentRuntime({ ...runtimeConfig, model }),
-	});
-
 	const pendingWrites: Promise<void>[] = [];
+	// Mirrors the local host: a compaction is recorded before the model call.
+	const onTranscriptCompacted = async (compaction: {
+		messages: never[];
+		compacted: never[];
+		systemPrompt?: string;
+	}) => {
+		if (!options.persist) return;
+		// Queued after the iteration writes already in flight, like the host.
+		await store.persistSessionCompaction(sessionId, {
+			...compaction,
+			reason: "auto",
+		});
+	};
+	const session = new SessionRuntime(
+		{ ...config, prepareTurn, onTranscriptCompacted } as never,
+		{
+			createAgentRuntimeImpl: (runtimeConfig) =>
+				createAgentRuntime({ ...runtimeConfig, model }),
+		},
+	);
+
 	session.subscribeEvents((event) => {
 		if (
 			options.persist &&
@@ -301,14 +339,20 @@ async function runOnce(options: BenchmarkOptions): Promise<RunMetrics> {
 	const persistedFileBytes = options.persist
 		? (await stat(messagesPath)).size
 		: 0;
+	let historyMessages = transcriptMessages;
+	let compactions = 0;
 	if (options.persist) {
-		// Guard the measurement: the persisted transcript must round-trip.
-		const persisted = parseMessagesFile(await readFile(messagesPath, "utf8"));
-		if (persisted?.messages.length !== transcriptMessages) {
+		// Guard the measurement: the persisted active context must round-trip
+		// to what the session holds.
+		const contents = await readFile(messagesPath, "utf8");
+		const active = parseMessagesFile(contents, { view: "active" });
+		if (active?.messages.length !== transcriptMessages) {
 			throw new Error(
-				`Persisted transcript has ${persisted?.messages.length ?? 0} messages; expected ${transcriptMessages}`,
+				`Persisted active context has ${active?.messages.length ?? 0} messages; expected ${transcriptMessages}`,
 			);
 		}
+		compactions = active.compactions;
+		historyMessages = parseMessagesFile(contents)?.messages.length ?? 0;
 	}
 	await rm(root, { recursive: true, force: true });
 
@@ -328,6 +372,8 @@ async function runOnce(options: BenchmarkOptions): Promise<RunMetrics> {
 		heapCurveMB: heapCurve,
 		persistedFileBytes,
 		transcriptMessages,
+		historyMessages,
+		compactions,
 	};
 }
 
@@ -351,6 +397,8 @@ function median(runs: RunMetrics[]): RunMetrics {
 		heapCurveMB: middle?.heapCurveMB ?? [],
 		persistedFileBytes: pick("persistedFileBytes"),
 		transcriptMessages: pick("transcriptMessages"),
+		historyMessages: pick("historyMessages"),
+		compactions: pick("compactions"),
 	};
 }
 
@@ -364,15 +412,18 @@ function formatComparison(before: BenchmarkResult, after: BenchmarkResult) {
 		["Early turn time", "earlyTurnMs", "ms"],
 		["Late turn time", "lateTurnMs", "ms"],
 		["Persisted transcript", "persistedFileBytes", "bytes"],
-		["Transcript messages", "transcriptMessages", ""],
+		["Messages in memory", "transcriptMessages", ""],
+		["Messages in history", "historyMessages", ""],
+		["Compactions", "compactions", ""],
 	];
 	const lines = [
 		`| Metric | ${before.label} | ${after.label} | Change |`,
 		"|---|---:|---:|---:|",
 	];
 	for (const [name, key, unit] of rows) {
-		const a = before.median[key] as number;
-		const b = after.median[key] as number;
+		// Results from before a metric existed report it as 0.
+		const a = (before.median[key] as number | undefined) ?? 0;
+		const b = (after.median[key] as number | undefined) ?? 0;
 		const change = a === 0 ? "n/a" : `${(((b - a) / a) * 100).toFixed(1)}%`;
 		const suffix = unit ? ` ${unit}` : "";
 		lines.push(`| ${name} | ${a}${suffix} | ${b}${suffix} | ${change} |`);
@@ -393,6 +444,7 @@ async function main(): Promise<void> {
 			"no-persist": { type: "boolean", default: false },
 			single: { type: "boolean", default: false },
 			"heap-snapshot": { type: "string" },
+			"max-input-tokens": { type: "string" },
 			compare: { type: "boolean", default: false },
 		},
 		allowPositionals: true,
@@ -423,6 +475,9 @@ async function main(): Promise<void> {
 		toolChars: Number(values["tool-chars"]),
 		persist: !values["no-persist"],
 		heapSnapshotPath: values["heap-snapshot"],
+		...(values["max-input-tokens"]
+			? { maxInputTokens: Number(values["max-input-tokens"]) }
+			: {}),
 	};
 
 	if (values.single) {
@@ -448,6 +503,9 @@ async function main(): Promise<void> {
 				"--tool-chars",
 				String(options.toolChars),
 				...(options.persist ? [] : ["--no-persist"]),
+				...(options.maxInputTokens
+					? ["--max-input-tokens", String(options.maxInputTokens)]
+					: []),
 			],
 			{ encoding: "utf8", maxBuffer: 16 * MB },
 		);

@@ -245,6 +245,12 @@ This is intentionally different from changing saved history. Hosts that need
 durable redaction, normalization, or policy filtering must apply that change
 before a message enters the transcript.
 
+The exception is compaction. When the result sets `replaceTranscript: true`,
+the returned messages also become the transcript (and are returned from
+`AgentRunResult.messages`), so the runtime no longer holds the messages they
+replaced. Later messages of the run append to them. `@cline/core` uses this
+so a long session keeps only its active context in memory.
+
 ### Plugins
 
 Plugins can contribute tools and hooks at setup time:

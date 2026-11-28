@@ -1316,6 +1316,15 @@ export class SessionRuntime {
 			if (!result) {
 				return undefined;
 			}
+			const replaceTranscript =
+				result.replaceTranscript === true && result.messages !== undefined;
+			if (replaceTranscript && result.messages) {
+				await this.recordTranscriptCompaction(
+					messages,
+					result.messages,
+					result.systemPrompt ?? context.systemPrompt,
+				);
+			}
 			return {
 				...(result.messages
 					? { messages: messagesToAgentMessages(result.messages) }
@@ -1323,8 +1332,31 @@ export class SessionRuntime {
 				...(result.systemPrompt !== undefined
 					? { systemPrompt: result.systemPrompt }
 					: {}),
+				...(replaceTranscript ? { replaceTranscript: true } : {}),
 			};
 		};
+	}
+
+	/**
+	 * A compaction replaces the transcript. Bring the conversation store up to
+	 * the runtime's current messages first (it can lag mid-run), let the host
+	 * record the cut with everything said so far (display-only entries
+	 * included) as history, then make the compacted messages the store's
+	 * transcript: the replaced history stays on disk only.
+	 */
+	private async recordTranscriptCompaction(
+		current: MessageWithMetadata[],
+		compacted: MessageWithMetadata[],
+		systemPrompt: string | undefined,
+	): Promise<void> {
+		this.conversation.replaceMessages(current);
+		const replaced = this.conversation.getMessages();
+		await this.config.onTranscriptCompacted?.({
+			messages: [...replaced],
+			compacted,
+			...(systemPrompt ? { systemPrompt } : {}),
+		});
+		this.conversation.replaceTranscript(compacted);
 	}
 
 	private async prepareMessagesForModelRequest(
