@@ -86,12 +86,20 @@ source in the benchmark):
   `ConversationStore` sync no longer deep-clones and re-converts the
   transcript, but it still rebuilds the store's array on every
   `message-added`. Sync incrementally, or keep a single store.
-- **`buildForApi` runs twice per turn** over the whole history: once to
-  produce `apiMessages` for compaction, once in the `beforeModel` bridge for
-  the actual request. The second pass sees fresh request copies (user and
-  extension `beforeModel` hooks may edit them in place), so it rebuilds its
-  indexes and caches miss. Building the request once, after compaction, is
-  the largest remaining per-turn cost (about a third of wall time).
+- ~~**`buildForApi` runs twice per turn.**~~ Done (change 10): the
+  `beforeModel` bridge reuses the `prepareTurn` bridge's build when nothing
+  changed the request in between.
+- **Two transcript representations.** The agents runtime keeps raw tool
+  outputs; Core's `ConversationStore` keeps the persisted form, which for
+  object outputs (MCP results) is a JSON string. A heap snapshot shows each
+  object output held twice (raw + JSON), plus an 8k truncated copy and a 2k
+  budget cut (bounded memos): about 2.3× the output size. Removing the
+  duplicate means one canonical representation.
+- **Request copies per turn.** The agents runtime copies the whole transcript
+  (one level deep) for every model request and again when a `beforeModel`
+  hook returns messages. That is several thousand short-lived objects per
+  turn at 4,000 messages. Copy-on-write request messages would remove most
+  of the remaining per-turn garbage.
 - **Compaction is projection-only.** The canonical prefix stays in memory
   forever, and each turn re-hashes the compacted prefix (SHA-256 over JSON)
   and deep-copies it with `JSON.parse(JSON.stringify(...))`
@@ -203,6 +211,33 @@ Fixes:
 - **Tried and dropped.** A UTF-8 byte-length cache keyed by string gave no
   measurable speedup and pinned ~110 MB of strings at 1,000 turns (peak
   +228 MB), so it was removed.
+
+### One build per turn and stable projections (change 10)
+
+- **One provider-request build per turn.** The `prepareTurn` bridge builds
+  `apiMessages` for compaction and records the request it came from. The
+  `beforeModel` bridge reuses that build when compaction returned no
+  messages, no hook returned messages, and the request is unchanged: same
+  array, same elements, and each element still shallow-equal to the
+  transcript message it was copied from (or to a snapshot taken at build
+  time). Real hosts always install a `beforeModel` hook (checkpoints), so a
+  plain "no hooks" condition would never apply. A hook that edits the
+  request in place, or a compaction, falls back to a fresh build. Before
+  landing, a verification mode compared the reused request with a fresh
+  build on every model call of the benchmark and the core and CLI suites:
+  no differences.
+- **Stable projections.** `MessageBuilder` reuses the previous turn's
+  projection of an unchanged block or message (truncated tool results,
+  recovery previews) instead of rebuilding an equal object. The request
+  conversion is memoized per projected message, and per-message text byte
+  counts are cached by message identity.
+- **Cheaper bookkeeping.** `ConversationStore.replaceMessages` skips its
+  id-map reinsertion pass when there are no display-only entries.
+  `addMissingToolResults` stops copying the blocks of messages without tool
+  results. The request-unchanged check allocates nothing.
+- **Heap snapshot option.** `--heap-snapshot <file>` (with `--single`)
+  writes a V8-format snapshot after the run, which can be opened in Chrome
+  DevTools.
 
 ## Measuring
 
@@ -317,3 +352,31 @@ At the default 200 turns, change 9 takes 605 ms (JSONL 770 ms, original
   largest piece is the second `buildForApi` pass per turn (see P1), then
   the `ConversationStore` array rebuild and the token estimator on request
   messages that budget truncation re-cuts each turn.
+
+#### After change 10 (one build per turn, stable projections)
+
+Median of 3. Raw results: `benchmarks/memory-2000turns-singlebuild.json`
+and `benchmarks/memory-singlebuild.json`.
+
+| Metric (2,000 turns) | Original | Change 9 | Change 10 | vs original | vs change 9 |
+|---|---:|---:|---:|---:|---:|
+| Wall time | 977.6 s | 102.7 s | 73.2 s | -92.5% | -28.7% |
+| Peak memory in use | 2375 MB | 1544 MB | 1372 MB | -42.2% | -11.1% |
+| Peak RSS | 2103 MB | 1542 MB | 1372 MB | -34.8% | -11.0% |
+| Allocator footprint after GC | 1618 MB | 1185 MB | 1198 MB | -25.9% | +1.1% |
+| Live heap growth after GC | 230 MB | 295 MB | 299 MB | +30.2% | +1.4% |
+| Early turn time | 42.8 ms | 3.0 ms | 2.1 ms | -95.1% | -30.0% |
+| Late turn time | 1018.7 ms | 108.7 ms | 76.3 ms | -92.5% | -29.8% |
+
+At 200 turns: 437 ms (original 8,919 ms), 297 MB peak (original 791 MB),
+late turns 2.6 ms (original 81.2 ms).
+
+- **Where memory stands.** Live growth (299 MB) is about five times the
+  raw tool output (60 MB). Strings account for about 2.3× of it: each
+  30k-character object output is held raw, as JSON, as an 8k truncated copy
+  and as a 2k budget cut (see P1, "Two transcript representations"). The
+  rest is per-message objects across the runtime and Core representations
+  and their caches. Peak memory is set by per-turn garbage on top of that.
+  Bun's `--smol` mode made no difference at 1,000 turns, so the peak is not
+  a GC-tuning problem. The next memory wins are a single canonical
+  transcript and copy-on-write request messages (P1).

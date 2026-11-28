@@ -162,6 +162,9 @@ export function prepareToolResultPreview(content: unknown): {
 	text: string | undefined;
 	images: ImageContent[];
 } {
+	if (typeof content === "string") {
+		return { text: content, images: [] };
+	}
 	const { textual, images } = splitToolResultMedia(content);
 	return {
 		text:

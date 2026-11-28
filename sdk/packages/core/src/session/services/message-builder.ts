@@ -119,6 +119,16 @@ export function getMessageBuilderOptionsFromEnv(
  */
 export class MessageBuilder {
 	private readonly recoveryNotices = new WeakSet<object>();
+	/**
+	 * Last projection of each source block and message. The projection of an
+	 * unchanged block (a truncated tool result, a recovery preview) is rebuilt
+	 * every turn as a new but equal object; reusing the previous one keeps the
+	 * provider request's identity stable from turn to turn, so identity-keyed
+	 * caches downstream (token estimates, request conversion) keep hitting.
+	 */
+	private readonly projectedBlocks = new WeakMap<ContentBlock, ContentBlock>();
+	private readonly projectedMessages = new WeakMap<Message, Message>();
+	private readonly messageTextBytes = new WeakMap<Message, number>();
 	private readonly getToolResultRecovery?: MessageBuilderOptions["getToolResultRecovery"];
 	private recoveryNoticeBytes = 0;
 	private indexedMessageCount = 0;
@@ -226,13 +236,32 @@ export class MessageBuilder {
 			let changed = false;
 			const content = message.content.map((block) => {
 				const next = this.transformBlock(block, message.role);
-				if (next !== block) {
-					changed = true;
+				if (next === block) {
+					return block;
 				}
+				changed = true;
+				const previous = this.projectedBlocks.get(block);
+				if (previous && shallowEqualProjection(previous, next)) {
+					return previous;
+				}
+				this.projectedBlocks.set(block, next);
 				return next;
 			});
-
-			return changed ? { ...message, content } : message;
+			if (!changed) {
+				return message;
+			}
+			const previous = this.projectedMessages.get(message);
+			if (
+				previous &&
+				Array.isArray(previous.content) &&
+				previous.content.length === content.length &&
+				previous.content.every((block, index) => block === content[index])
+			) {
+				return previous;
+			}
+			const projected = { ...message, content };
+			this.projectedMessages.set(message, projected);
+			return projected;
 		});
 
 		const mediaLimited = this.applyMediaBudget(prepared);
@@ -610,6 +639,24 @@ export class MessageBuilder {
 				if (pendingMissingToolCalls.size > 0) {
 					pendingMissingToolCalls.clear();
 					changed = true;
+				}
+				continue;
+			}
+
+			if (
+				Array.isArray(message.content) &&
+				!message.content.some((block) => block.type === "tool_result")
+			) {
+				// No tool results to split out (the common case): same handling as
+				// the general path below, without copying the blocks.
+				flushMissing();
+				pushRepairedMessage(message);
+				if (message.role === "assistant") {
+					this.trackMissingToolCalls(
+						message,
+						existingToolResultIds,
+						pendingMissingToolCalls,
+					);
 				}
 				continue;
 			}
@@ -1351,37 +1398,49 @@ export class MessageBuilder {
 	}
 
 	private countMessageTextBytes(messages: Message[]): number {
+		// Most of the request is the same message objects every turn (see
+		// `projectedMessages`), so per-message counts are cached by identity.
 		let total = 0;
 		for (const message of messages) {
-			if (typeof message.content === "string") {
-				total += utf8ByteLength(message.content);
-				continue;
+			let bytes = this.messageTextBytes.get(message);
+			if (bytes === undefined) {
+				bytes = this.countSingleMessageTextBytes(message);
+				this.messageTextBytes.set(message, bytes);
 			}
-			for (const block of message.content) {
-				if (block.type === "text") {
-					total += utf8ByteLength(block.text);
-				} else if (block.type === "thinking") {
-					total += utf8ByteLength(block.thinking);
-				} else if (block.type === "file") {
+			total += bytes;
+		}
+		return total;
+	}
+
+	private countSingleMessageTextBytes(message: Message): number {
+		let total = 0;
+		if (typeof message.content === "string") {
+			return utf8ByteLength(message.content);
+		}
+		for (const block of message.content) {
+			if (block.type === "text") {
+				total += utf8ByteLength(block.text);
+			} else if (block.type === "thinking") {
+				total += utf8ByteLength(block.thinking);
+			} else if (block.type === "file") {
+				total += utf8ByteLength(block.content);
+			} else if (block.type === "tool_use") {
+				// Model-generated tool arguments ship on the wire too. Counting
+				// them keeps the budget honest; if tool results alone cannot
+				// absorb the overflow, oversized argument strings are truncated
+				// as a last resort (see collectTruncationCandidates).
+				total += countNestedStringBytes(block.input);
+			} else if (block.type === "tool_result") {
+				if (typeof block.content === "string") {
 					total += utf8ByteLength(block.content);
-				} else if (block.type === "tool_use") {
-					// Model-generated tool arguments ship on the wire too. Counting
-					// them keeps the budget honest; if tool results alone cannot
-					// absorb the overflow, oversized argument strings are truncated
-					// as a last resort (see collectTruncationCandidates).
-					total += countNestedStringBytes(block.input);
-				} else if (block.type === "tool_result") {
-					if (typeof block.content === "string") {
-						total += utf8ByteLength(block.content);
-					} else {
-						for (const entry of block.content) {
-							if (entry.type === "text") {
-								total += utf8ByteLength(entry.text);
-							} else if (entry.type === "file") {
-								total += utf8ByteLength(entry.content);
-							} else if (isStructuredToolResultEntry(entry)) {
-								total += countNestedStringBytes(entry);
-							}
+				} else {
+					for (const entry of block.content) {
+						if (entry.type === "text") {
+							total += utf8ByteLength(entry.text);
+						} else if (entry.type === "file") {
+							total += utf8ByteLength(entry.content);
+						} else if (isStructuredToolResultEntry(entry)) {
+							total += countNestedStringBytes(entry);
 						}
 					}
 				}
@@ -1924,6 +1983,51 @@ function collectNestedStringCandidates(
 			visit(record[key], key);
 		}
 	}
+}
+
+/**
+ * Two projections of the same block are interchangeable when their fields
+ * are identical, comparing a `content` array entry by entry (entries equal
+ * by identity or by identical fields). Recovery notices stay registered in
+ * `recoveryNotices` across builds, so reusing an earlier one is safe.
+ */
+function shallowEqualProjection(a: ContentBlock, b: ContentBlock): boolean {
+	const left = a as unknown as Record<string, unknown>;
+	const right = b as unknown as Record<string, unknown>;
+	const keys = Object.keys(left);
+	if (keys.length !== Object.keys(right).length) return false;
+	return keys.every((key) => {
+		const x = left[key];
+		const y = right[key];
+		if (x === y) return true;
+		if (key !== "content" || !Array.isArray(x) || !Array.isArray(y)) {
+			return false;
+		}
+		return (
+			x.length === y.length &&
+			x.every((entry, index) => {
+				const other = y[index];
+				if (entry === other) return true;
+				if (
+					typeof entry !== "object" ||
+					typeof other !== "object" ||
+					!entry ||
+					!other
+				) {
+					return false;
+				}
+				const entryKeys = Object.keys(entry);
+				return (
+					entryKeys.length === Object.keys(other).length &&
+					entryKeys.every(
+						(entryKey) =>
+							(entry as Record<string, unknown>)[entryKey] ===
+							(other as Record<string, unknown>)[entryKey],
+					)
+				);
+			})
+		);
+	});
 }
 
 function getAtPath(

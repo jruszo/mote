@@ -84,6 +84,7 @@ import {
 	agentMessagesToMessagesWithMetadata,
 	agentMessageToMessageWithMetadata,
 	messagesToAgentMessages,
+	messageToAgentMessages,
 	sharedAgentMessageToMessageWithMetadata,
 } from "../config/agent-message-codec";
 import { createAgentRuntimeConfig } from "../config/agent-runtime-config-builder";
@@ -342,6 +343,8 @@ export class SessionRuntime {
 	readonly telemetry?: ITelemetryService;
 	private readonly conversation: ConversationStore;
 	private readonly toolResultCache: ToolResultCache;
+	/** Provider-request build from this turn's `prepareTurn`, if any. */
+	private pendingRequestBuild: RequestBuild | undefined;
 	private cacheableToolNames = new Set<string>();
 	private readonly maxCachedResultChars: number;
 	private pendingTerminalError:
@@ -1235,6 +1238,8 @@ export class SessionRuntime {
 				return control;
 			},
 			beforeModel: async (ctx) => {
+				const build = this.pendingRequestBuild;
+				this.pendingRequestBuild = undefined;
 				const stopped = await trackerSettled();
 				if (stopped) return stopped;
 				const control = await hooks.beforeModel?.(ctx);
@@ -1242,8 +1247,13 @@ export class SessionRuntime {
 					return control;
 				}
 				const messages = control?.messages ?? ctx.request.messages;
-				const preparedMessages =
-					await this.prepareMessagesForModelRequest(messages);
+				const reusable =
+					build !== undefined &&
+					control?.messages === undefined &&
+					isUnchangedRequest(messages, build);
+				const preparedMessages = reusable
+					? requestMessagesFromApiMessages(build.apiMessages)
+					: await this.prepareMessagesForModelRequest(messages);
 				return {
 					...control,
 					messages: preparedMessages,
@@ -1282,6 +1292,13 @@ export class SessionRuntime {
 					: sharedAgentMessageToMessageWithMetadata(origin);
 			});
 			const apiMessages = await this.prepareProviderMessagesForApi(messages);
+			// The beforeModel bridge builds the provider request from these same
+			// messages; remember this build so it can be reused when nothing
+			// changes the request in between (no compaction, no hook edits).
+			this.pendingRequestBuild = recordRequestBuild(
+				context.messages,
+				apiMessages,
+			);
 			const result = await prepareTurn({
 				agentId: context.agentId,
 				conversationId:
@@ -1725,3 +1742,124 @@ async function buildUserTurnContent(
 function tryGetModelInfo(config: AgentConfig): ModelInfo | undefined {
 	return resolveKnownModelsFromConfig(config)?.[config.modelId];
 }
+
+/**
+ * A provider-request build made in the `prepareTurn` bridge, with what is
+ * needed to prove later that the request it was built from is unchanged.
+ */
+interface RequestBuild {
+	requestMessages: readonly AgentMessage[];
+	/** The request's elements at build time. */
+	items: readonly AgentMessage[];
+	/**
+	 * What each element must still match: its transcript origin (immutable)
+	 * when it is a request copy, else a shallow snapshot taken at build time.
+	 */
+	baselines: readonly AgentMessage[];
+	apiMessages: readonly MessageWithMetadata[];
+}
+
+function recordRequestBuild(
+	requestMessages: readonly AgentMessage[],
+	apiMessages: readonly MessageWithMetadata[],
+): RequestBuild {
+	return {
+		requestMessages,
+		items: requestMessages.slice(),
+		baselines: requestMessages.map((message) => {
+			const origin = resolveRequestMessageOrigin(message);
+			if (origin !== message) return origin;
+			return {
+				...message,
+				content: message.content.map((part) => ({ ...part })),
+			};
+		}),
+		apiMessages,
+	};
+}
+
+/**
+ * True when `messages` is the request a build was made from and nothing has
+ * edited it since: same array, same elements, and every element still
+ * shallow-equal (message fields, its content parts and their fields) to
+ * what it was. Edits through nested objects are shared with the transcript
+ * itself and are not looked for.
+ */
+function isUnchangedRequest(
+	messages: readonly AgentMessage[],
+	build: RequestBuild,
+): boolean {
+	if (messages !== build.requestMessages) return false;
+	if (messages.length !== build.items.length) return false;
+	for (let i = 0; i < messages.length; i++) {
+		if (messages[i] !== build.items[i]) return false;
+		if (!shallowEquivalent(messages[i], build.baselines[i], 3)) return false;
+	}
+	return true;
+}
+
+function shallowEquivalent(a: unknown, b: unknown, depth: number): boolean {
+	if (a === b) return true;
+	if (depth === 0) return false;
+	if (typeof a !== "object" || typeof b !== "object" || !a || !b) {
+		return false;
+	}
+	if (Array.isArray(a) || Array.isArray(b)) {
+		if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
+			return false;
+		}
+		for (let i = 0; i < a.length; i++) {
+			if (!shallowEquivalent(a[i], b[i], depth - 1)) return false;
+		}
+		return true;
+	}
+	// Keys holding `undefined` count as absent: request copies always carry
+	// `metadata`, `modelInfo` and `metrics`, even when the source has none.
+	// Runs over the whole request every turn, so no key arrays are built.
+	const left = a as Record<string, unknown>;
+	const right = b as Record<string, unknown>;
+	let definedKeys = 0;
+	for (const key in left) {
+		const value = left[key];
+		if (value === undefined) continue;
+		definedKeys++;
+		if (!shallowEquivalent(value, right[key], depth - 1)) return false;
+	}
+	for (const key in right) {
+		if (right[key] !== undefined) definedKeys--;
+	}
+	return definedKeys === 0;
+}
+
+/**
+ * The model request from a `buildForApi` result, in the same shape the
+ * `beforeModel` bridge's own build produces: provider messages carry only
+ * role and content (`agentMessagesToMessages` drops ids, timestamps and
+ * metadata), then split back into agent messages.
+ */
+function requestMessagesFromApiMessages(
+	apiMessages: readonly MessageWithMetadata[],
+): AgentMessage[] {
+	return apiMessages.flatMap((message) => {
+		let converted = requestMessagesByApiMessage.get(message);
+		if (!converted) {
+			converted = messageToAgentMessages({
+				role: message.role,
+				content: message.content,
+			});
+			requestMessagesByApiMessage.set(message, converted);
+		}
+		return converted;
+	});
+}
+
+/**
+ * Request messages per `buildForApi` message. MessageBuilder reuses the
+ * projection of unchanged history, so most of each turn's request converts
+ * from cache. Safe to share: the runtime copies `beforeModel` results before
+ * using them.
+ */
+const requestMessagesByApiMessage = new WeakMap<
+	MessageWithMetadata,
+	AgentMessage[]
+>();

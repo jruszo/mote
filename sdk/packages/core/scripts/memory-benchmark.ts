@@ -25,6 +25,10 @@
  *   --runs <n>          Isolated runs; the median is reported (default 3)
  *   --label <text>      Label stored in the result (default "run")
  *   --out <file>        Write the JSON result to this file
+ *   --heap-snapshot <file>
+ *                       With --single, write a V8-format heap snapshot taken
+ *                       after the run (session still alive, after a full GC);
+ *                       open it in Chrome DevTools > Memory.
  *
  * Each run happens in a fresh child process so heaps do not leak between
  * runs. Under Bun, memory figures come from the allocator (`bun:jsc`
@@ -57,6 +61,8 @@ interface BenchmarkOptions {
 	toolChars: number;
 	/** Persist the transcript on every iteration, as the local host does. */
 	persist: boolean;
+	/** Write a heap snapshot here after the run (Bun only). */
+	heapSnapshotPath?: string;
 }
 
 interface RunMetrics {
@@ -279,6 +285,17 @@ async function runOnce(options: BenchmarkOptions): Promise<RunMetrics> {
 
 	const transcriptMessages = session.getMessages().length;
 	forceGc();
+	if (options.heapSnapshotPath) {
+		const bun = (
+			globalThis as {
+				Bun?: { generateHeapSnapshot?: (format: "v8") => string };
+			}
+		).Bun;
+		if (!bun?.generateHeapSnapshot) {
+			throw new Error("--heap-snapshot needs Bun");
+		}
+		await writeFile(options.heapSnapshotPath, bun.generateHeapSnapshot("v8"));
+	}
 	const retainedHeap = memoryInUse();
 	const liveGrowth = liveBytes() - baselineLive;
 	const persistedFileBytes = options.persist
@@ -375,6 +392,7 @@ async function main(): Promise<void> {
 			out: { type: "string" },
 			"no-persist": { type: "boolean", default: false },
 			single: { type: "boolean", default: false },
+			"heap-snapshot": { type: "string" },
 			compare: { type: "boolean", default: false },
 		},
 		allowPositionals: true,
@@ -404,6 +422,7 @@ async function main(): Promise<void> {
 		deltaChars: Number(values["delta-chars"]),
 		toolChars: Number(values["tool-chars"]),
 		persist: !values["no-persist"],
+		heapSnapshotPath: values["heap-snapshot"],
 	};
 
 	if (values.single) {

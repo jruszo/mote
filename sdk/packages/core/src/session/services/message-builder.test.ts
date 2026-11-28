@@ -2406,6 +2406,23 @@ describe("MessageBuilder truncation memo", () => {
 		return block?.content;
 	};
 
+	it("reuses the previous projection of unchanged history across builds", () => {
+		const builder = new MessageBuilder();
+		const transcript = buildTranscript(
+			"line of command output\n".repeat(2_000),
+		);
+		const first = builder.buildForApi(transcript);
+		const second = builder.buildForApi(transcript);
+		// The truncated tool result is a new projection the first time...
+		expect(first[2]).not.toBe(transcript[2]);
+		// ...and the very same object on the next build of the same history.
+		expect(second[2]).toBe(first[2]);
+		expect(second[0]).toBe(transcript[0]);
+		// A changed source block gets a fresh projection.
+		const changed = buildTranscript("other output\n".repeat(2_000));
+		expect(builder.buildForApi(changed)[2]).not.toBe(first[2]);
+	});
+
 	it("reuses the same truncated string when the transcript is re-projected", () => {
 		const builder = new MessageBuilder();
 		const output = "line of command output\n".repeat(2_000);

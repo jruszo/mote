@@ -47,6 +47,14 @@ export class ConversationStore {
 	}
 
 	replaceMessages(messages: readonly MessageWithMetadata[]): void {
+		// Runs on every runtime message, so skip the reinsertion pass (an id map
+		// over the whole transcript) when there is nothing to reinsert.
+		if (
+			!this.messages.some((message) => message.metadata?.displayOnly === true)
+		) {
+			this.messages = messages.slice();
+			return;
+		}
 		// Agent snapshots exclude display-only entries. Reinsert each after its
 		// closest surviving predecessor; compacted-away history lands at the start.
 		const indices = new Map(
