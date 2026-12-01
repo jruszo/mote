@@ -1,5 +1,6 @@
 import { type EventMessage, PostHog } from "posthog-node"
 import { ClineEndpoint } from "@/config"
+import { ExtensionRegistryInfo } from "@/registry"
 import { fetch } from "@/shared/net"
 import { posthogConfig } from "@/shared/services/config/posthog-config"
 import { Logger } from "@/shared/services/Logger"
@@ -68,9 +69,9 @@ export class PostHogClientProvider {
 			if (frames?.length) {
 				for (let j = 0; j < frames.length; j++) {
 					const fileName = frames[j]?.filename
-					// The extension filename will include "saoudrizwan"
+					// The extension's install folder is named after its ID ("mote.mote-…")
 					// The CLI filename will include "cline"
-					if (fileName?.includes("saoudrizwan") || fileName?.includes("cline")) {
+					if (fileName?.includes(ExtensionRegistryInfo.id) || fileName?.includes("cline")) {
 						return event
 					}
 				}
